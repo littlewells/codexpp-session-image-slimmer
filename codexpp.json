@@ -1,0 +1,87 @@
+{
+  "id": "session-image-slimmer",
+  "name": "会话图片一键瘦身",
+  "version": "0.2.2",
+  "description": "点击输入区按钮后，扫描当前会话的 rollout JSONL，按工具图/用户图独立配额压缩或替换历史图片，并清理字节偏移投影缓存。无后台轮询。",
+  "engines": {
+    "codexpp": 1
+  },
+  "renderer": [
+    "renderer.js"
+  ],
+  "permissions": {
+    "routes": []
+  },
+  "config": {
+    "keepToolImages": {
+      "type": "number",
+      "title": {
+        "zh": "保留最近工具图片",
+        "en": "Recent tool images to keep"
+      },
+      "description": {
+        "zh": "按会话末尾倒序保留，范围 0-20。",
+        "en": "Keep the newest tool images, from 0 to 20."
+      },
+      "default": 3,
+      "min": 0,
+      "max": 20
+    },
+    "keepUserImages": {
+      "type": "number",
+      "title": {
+        "zh": "保留最近用户图片",
+        "en": "Recent user images to keep"
+      },
+      "description": {
+        "zh": "单独计算用户贴图配额；-1 表示全部保留。",
+        "en": "Separate user-image quota; -1 keeps all."
+      },
+      "default": 10,
+      "min": -1,
+      "max": 100
+    },
+    "maxDimension": {
+      "type": "number",
+      "title": {
+        "zh": "图片最长边",
+        "en": "Maximum image dimension"
+      },
+      "default": 1024,
+      "min": 64,
+      "max": 8192
+    },
+    "jpegQuality": {
+      "type": "number",
+      "title": {
+        "zh": "JPEG 质量",
+        "en": "JPEG quality"
+      },
+      "default": 75,
+      "min": 1,
+      "max": 100
+    },
+    "minCompressBytes": {
+      "type": "number",
+      "title": {
+        "zh": "跳过小图片阈值（字节）",
+        "en": "Skip-small-image threshold (bytes)"
+      },
+      "default": 30720,
+      "min": 0,
+      "max": 104857600
+    },
+    "confirmBeforeRun": {
+      "type": "boolean",
+      "title": {
+        "zh": "执行前显示预览确认",
+        "en": "Show preview confirmation"
+      },
+      "default": true
+    }
+  },
+  "backend": {
+    "script": "backend/main.mjs"
+  },
+  "repository": "littlewells/codexpp-session-image-slimmer"
+}
