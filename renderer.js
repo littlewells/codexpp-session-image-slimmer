@@ -3,7 +3,8 @@
   const lightning = `<svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M14.6 1.2 4.5 13.1h6.1l-1 9.7 9.9-13h-6.1l1.2-8.6Z" fill="#ffd43b" stroke="#d62828" stroke-width="1.25" stroke-linejoin="round"/></svg>`;
   const labels = {
     running: "运行中", preview: "等待确认", done: "瘦身完成",
-    noop: "无需瘦身", failed: "任务未完成", interrupted: "任务中断",
+    waiting: "等待下次启动", noop: "无需瘦身", failed: "任务未完成",
+    interrupted: "任务中断", cancelled: "已取消",
   };
   const phases = {
     checking: "正在检查会话和写入锁…",
@@ -158,7 +159,8 @@
       function drawJob(body, job) {
         const status = node("div", null, "sis-status");
         status.setAttribute("role", job.status === "failed" ? "alert" : "status");
-        status.append(node("div", labels[job.status], `sis-summary${job.status === "running" ? " sis-working" : ""}`));
+        const deferredPreview = job.status === "preview" && (job.result?.deferred === true || job.result?.canDefer === true);
+        status.append(node("div", deferredPreview ? "等待排队确认" : labels[job.status], `sis-summary${job.status === "running" ? " sis-working" : ""}`));
         if (job.status === "running") status.append(node("div", phases[job.phase], "sis-caption"));
         if (job.message) status.append(node("div", job.message, "sis-caption"));
         if (job.historyWarning) status.append(node("div", job.historyWarning, "sis-caption"));
@@ -167,12 +169,17 @@
         if (when) status.append(node("div", when, "sis-caption"));
         const result = job.result;
         if (result) {
+          if (result.deferred === true || result.canDefer === true) {
+            status.append(node("div", result.message || "当前会话仍由 Codex 加载。确认后会将任务排入下次启动前处理。", "sis-caption"));
+            body.append(status);
+            return;
+          }
           const size = result.afterBytes == null
             ? `会话大小 ${bytes(result.beforeBytes)}`
             : `${bytes(result.beforeBytes)} → ${bytes(result.afterBytes)} · 节省 ${bytes(Math.max(0, result.beforeBytes - result.afterBytes))}`;
           status.append(node("div", size, "sis-summary"));
           const counts = job.status === "preview"
-            ? `预计压缩 ${result.imagesToCompress} 张 · 占位 ${(result.toolImagesToOmit ?? 0) + (result.userImagesToOmit ?? 0)} 张`
+            ? `预计压缩 ${Number(result.imagesToCompress ?? 0)} 张 · 占位 ${(result.toolImagesToOmit ?? 0) + (result.userImagesToOmit ?? 0)} 张`
             : `压缩 ${(result.toolImagesCompressed ?? 0) + (result.userImagesCompressed ?? 0)} 张 · 占位 ${(result.toolImagesOmitted ?? 0) + (result.userImagesOmitted ?? 0)} 张`;
           status.append(node("div", counts, "sis-caption"));
           if (result.failedCount) status.append(node("div", `${result.failedCount} 张解码失败，保持原样。`, "sis-caption"));
@@ -223,13 +230,22 @@
           }
           const actions = node("div", null, "sis-actions");
           if (current?.status === "preview") {
-            const execute = button("确认瘦身", () => void start("run"), "sis-primary");
+            const deferred = current.result?.deferred === true || current.result?.canDefer === true;
+            const execute = button(
+              deferred ? "排队并在下次启动前执行" : "确认瘦身",
+              () => void start(deferred ? "defer" : "run"),
+              "sis-primary",
+            );
             execute.disabled = isBusy();
-            actions.append(execute, button("取消预览", () => {
+            const cancel = button(deferred ? "暂不排队" : "取消预览", () => {
               current = null;
               autoRun = false;
               draw();
-            }));
+            });
+            cancel.disabled = isBusy();
+            actions.append(execute, cancel);
+          } else if (current?.status === "waiting") {
+            actions.append(button("取消排队", () => void cancelDeferred(), "sis-primary"));
           } else if (!isBusy()) {
             actions.append(button("扫描当前会话", () => {
               const selection = currentTarget();
@@ -260,6 +276,15 @@
           }
           body.append(list);
           const job = history.find(({ id }) => id === selected);
+          const actions = node("div", null, "sis-actions");
+          const removable = (entry) => !["running", "waiting", "queued", "committing"].includes(entry.status);
+          const remove = button("删除选中记录", () => void deleteHistory(job.id));
+          remove.disabled = isBusy() || loadingHistory || !removable(job);
+          const clear = button("一键清空历史", () => void deleteHistory());
+          clear.disabled = isBusy() || loadingHistory || !history.some(removable);
+          clear.title = "清除已结束的任务记录，保留排队中的任务";
+          actions.append(remove, clear);
+          body.append(actions);
           drawJob(body, job);
           drawImages(body, job.result?.images);
         }
@@ -271,7 +296,7 @@
       }
 
       function receive(job) {
-        if (!job || (current?.id === job.id && current.status !== "running")) return;
+        if (!job || (current?.id === job.id && current.status === job.status && current.status !== "running")) return;
         refreshVersion += 1;
         current = job;
         target = { id: job.threadId, title: job.title };
@@ -282,15 +307,19 @@
             notified.add(job.id);
             const summary = job.status === "done"
               ? `图片瘦身完成，节省 ${bytes(Math.max(0, job.result.beforeBytes - job.result.afterBytes))}`
-              : `图片瘦身 · ${labels[job.status]}${job.message ? `：${job.message}` : ""}`;
-            ctx.toast(summary, { type: job.status === "done" ? "success" : job.status === "noop" ? "info" : "warn" });
+              : job.status === "waiting"
+                ? "已排队；完全退出 Codex 后再通过 Codex++ 启动即可执行"
+                : `图片瘦身 · ${labels[job.status]}${job.message ? `：${job.message}` : ""}`;
+            ctx.toast(summary, {
+              type: job.status === "done" ? "success" : ["noop", "waiting", "cancelled"].includes(job.status) ? "info" : "warn",
+            });
           }
         }
         draw();
         watchStatus();
         if (job.status === "preview" && autoRun) {
           autoRun = false;
-          if (!pending) void start("run");
+          if (!pending) void start(job.result?.deferred === true || job.result?.canDefer === true ? "defer" : "run");
           else autoRun = true;
         }
       }
@@ -323,7 +352,7 @@
       }
 
       async function refresh() {
-        if (loadingHistory) return;
+        if (loadingHistory || pending) return;
         loadingHistory = true;
         const version = refreshVersion;
         draw();
@@ -354,7 +383,12 @@
         if (isBusy() || !target) return;
         const selection = target;
         const expectedVersion = mode === "run" ? current?.result?.version : undefined;
-        if (mode === "run" && !expectedVersion) return;
+        if (mode === "run" && !expectedVersion) {
+          errorText = "预览缺少会话版本信息，未执行任何写入。请重新扫描；若会话仍被锁定，请选择延迟排队。";
+          ctx.toast(errorText, { type: "warn" });
+          draw();
+          return;
+        }
         pending = true;
         errorText = "";
         page = 0;
@@ -377,8 +411,52 @@
           watchStatus();
           if (mode === "scan" && current?.status === "preview" && autoRun) {
             autoRun = false;
-            void start("run");
+            void start(
+              current.result?.deferred === true || current.result?.canDefer === true
+                ? "defer"
+                : "run",
+            );
           }
+        }
+      }
+
+      async function cancelDeferred() {
+        if (pending || current?.status !== "waiting") return;
+        pending = true;
+        draw();
+        try {
+          const job = await ctx.backend.call("cancelDeferred", { id: current.id });
+          receive(job);
+        } catch (error) {
+          errorText = shortError(error);
+          ctx.toast(errorText, { type: "warn" });
+          ctx.fail(error);
+        } finally {
+          pending = false;
+          draw();
+        }
+      }
+
+      async function deleteHistory(id) {
+        if (isBusy() || loadingHistory) return;
+        pending = true;
+        errorText = "";
+        refreshVersion += 1;
+        draw();
+        try {
+          const result = await ctx.backend.call("deleteHistory", id === undefined ? {} : { id });
+          refreshVersion += 1;
+          history = result.history;
+          if (result.deletedIds.includes(current?.id)) current = null;
+          selected = history.some((job) => job.id === selected) ? selected : history[0]?.id;
+          page = 0;
+          ctx.toast(result.deletedIds.length ? `已删除 ${result.deletedIds.length} 条任务记录` : "没有可删除的任务记录", { type: "info" });
+        } catch (error) {
+          errorText = shortError(error);
+          ctx.toast(errorText, { type: "warn" });
+        } finally {
+          pending = false;
+          draw();
         }
       }
 

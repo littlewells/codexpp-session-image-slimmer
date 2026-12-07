@@ -10,6 +10,14 @@ import { createJobs, validateThreadId, validateThreadRef } from "./jobs.mjs";
 
 const require = createRequire(import.meta.url);
 const randomId = () => `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const throwIfDeadlineExceeded = (deadlineAt) => {
+  if (!deadlineAt || Date.now() < deadlineAt) return;
+  const error = new Error("启动前处理超过安全时限；原会话未替换，任务会保留并在下次启动时重试。");
+  error.code = "DEFERRED_DEADLINE";
+  throw error;
+};
+const deferredPath = () => path.join(codexHome(), "session-image-slimmer", "deferred-job.json");
 const DEFAULTS = {
   keepToolImages: 3,
   keepUserImages: 10,
@@ -111,6 +119,23 @@ const sqliteExec = async (dbPath, sql) => {
   }
 };
 
+const writeJsonAtomic = async (filePath, value) => {
+  await fsp.mkdir(path.dirname(filePath), { recursive: true });
+  const temporary = `${filePath}.${randomId()}.tmp`;
+  try {
+    const handle = await fsp.open(temporary, "wx", 0o600);
+    try {
+      await handle.writeFile(JSON.stringify(value), "utf8");
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await fsp.rename(temporary, filePath);
+  } finally {
+    await fsp.rm(temporary, { force: true }).catch(() => {});
+  }
+};
+
 const resolveRolloutPath = async (threadId) => {
   const stateDb = path.join(codexHome(), "state_5.sqlite");
   const rows = await sqliteJson(
@@ -199,7 +224,9 @@ const checkWriterLock = async (threadId) => {
 
   if (result.code === 0) return;
   if (result.code === 23) {
-    throw new Error("Codex 仍持有该会话的系统写入锁。对话这一轮结束不代表线程锁已释放；只要线程仍被 Codex 加载，就不能安全地原地瘦身。请先关闭/卸载该会话；不要手动删除 .lock 文件。");
+    const error = new Error("Codex 仍持有该会话的系统写入锁。");
+    error.code = "THREAD_LOCKED";
+    throw error;
   }
   throw new Error("无法安全检查会话的系统锁状态；为保护会话，本次未执行。");
 };
@@ -516,7 +543,7 @@ const encodeCompressedDataUri = (source, encoded) => {
   return ["data:", "image/jpeg;base64,", base64].join("");
 };
 
-const markPlan = async (filePath, options) => {
+const markPlan = async (filePath, options, deadlineAt) => {
   const images = [];
   let lineNo = 0;
   for await (const line of readLines(filePath)) {
@@ -530,6 +557,7 @@ const markPlan = async (filePath, options) => {
     }
     const found = imagesInRecord(record);
     for (let localIndex = 0; localIndex < found.length; localIndex += 1) {
+      throwIfDeadlineExceeded(deadlineAt);
       const item = found[localIndex];
       const source = await findImageSource(item.value);
       images.push({
@@ -580,6 +608,7 @@ const markPlan = async (filePath, options) => {
       imagesToCompress += 1;
       try {
         const { data: compressed, info } = await compressImage(source, options);
+        throwIfDeadlineExceeded(deadlineAt);
         if (compressed.length < source.bytes.length) {
           plan.set(image.key, {
             action: "compress",
@@ -661,9 +690,10 @@ const applyPlan = (record, lineNo, plan, stats) => {
   return changed;
 };
 
-const writeSlimmedFile = async (filePath, plan, stats, beforeReplace) => {
+const writeSlimmedFile = async (filePath, plan, stats, beforeReplace, temporaryPath, deadlineAt) => {
   const directory = path.dirname(filePath);
-  const temporary = path.join(directory, `.${path.basename(filePath)}.${randomId()}.tmp`);
+  const temporary = temporaryPath || path.join(directory, `.${path.basename(filePath)}.${randomId()}.tmp`);
+  if (fs.existsSync(temporary)) throw new Error("发现未完成的临时文件；为保护会话，本次未执行。");
   const input = readLines(filePath);
   const output = fs.createWriteStream(temporary, { encoding: "utf8", flags: "wx" });
   const outputFinished = new Promise((resolve, reject) => {
@@ -676,6 +706,7 @@ const writeSlimmedFile = async (filePath, plan, stats, beforeReplace) => {
   let lineNo = 0;
   try {
     for await (const line of input) {
+      throwIfDeadlineExceeded(deadlineAt);
       lineNo += 1;
       let outputLine = line;
       if (changedLines.has(lineNo)) {
@@ -693,6 +724,7 @@ const writeSlimmedFile = async (filePath, plan, stats, beforeReplace) => {
         });
       }
     }
+    throwIfDeadlineExceeded(deadlineAt);
     output.end();
     await outputFinished;
     await handleClosed;
@@ -704,7 +736,9 @@ const writeSlimmedFile = async (filePath, plan, stats, beforeReplace) => {
       await handle.close();
     }
     await beforeReplace();
+    throwIfDeadlineExceeded(deadlineAt);
     const { size } = await fsp.stat(temporary);
+    throwIfDeadlineExceeded(deadlineAt);
     await fsp.rename(temporary, filePath);
     return size;
   } catch (error) {
@@ -732,7 +766,16 @@ const fileVersion = ({ size, mtimeMs, ctimeMs, ino }) => [size, mtimeMs, ctimeMs
 
 const inspectThread = async ({ threadId, options }, phase = () => {}) => {
   threadId = await resolveThreadId(threadId);
-  await checkWriterLock(threadId);
+  try {
+    await checkWriterLock(threadId);
+  } catch (error) {
+    if (error.code !== "THREAD_LOCKED") throw error;
+    return {
+      canDefer: true,
+      deferred: true,
+      message: "此会话仍由 Codex 加载，当前无法安全预览。确认后会在下次启动前扫描当时保存的版本并执行瘦身。",
+    };
+  }
   const filePath = await resolveRolloutPath(threadId);
   const original = await fsp.stat(filePath);
   const merged = mergeOptions(options);
@@ -763,7 +806,36 @@ const inspectThread = async ({ threadId, options }, phase = () => {}) => {
   };
 };
 
-const slimThread = async ({ threadId, options, expectedVersion }, phase = () => {}) => {
+const queueDeferredThread = async ({ id, threadId, requestedThreadId, title, options, startedAt }) => {
+  threadId = await resolveThreadId(threadId);
+  validateThreadId(threadId);
+  const filePath = deferredPath();
+  let existing;
+  try {
+    existing = JSON.parse(await fsp.readFile(filePath, "utf8"));
+  } catch (error) {
+    if (error.code !== "ENOENT") throw new Error("无法读取已有的延迟瘦身任务；未覆盖该任务。");
+  }
+  if (existing && !["done", "noop", "failed", "cancelled"].includes(existing.status)) {
+    throw new Error("已有一个延迟瘦身任务尚未结束，请先完成或取消它。");
+  }
+  const deferred = {
+    schemaVersion: 1,
+    id,
+    threadId,
+    requestedThreadId,
+    title: typeof title === "string" ? title.slice(0, 90) : "",
+    options: mergeOptions(options),
+    status: "queued",
+    message: "已排队；请完全退出 Codex，再通过 Codex++ 启动 Codex。",
+    startedAt,
+    queuedAt: new Date().toISOString(),
+  };
+  await writeJsonAtomic(filePath, deferred);
+  return { deferred: true, message: deferred.message };
+};
+
+const slimThread = async ({ threadId, options, expectedVersion, jobId, deadlineAt }, phase = () => {}) => {
   threadId = await resolveThreadId(threadId);
   await checkWriterLock(threadId);
   const filePath = await resolveRolloutPath(threadId);
@@ -773,7 +845,8 @@ const slimThread = async ({ threadId, options, expectedVersion }, phase = () => 
     throw new Error("预览之后会话文件发生变化，请重新扫描并确认。");
   }
   phase("preparing");
-  const plan = await markPlan(filePath, merged);
+  const plan = await markPlan(filePath, merged, deadlineAt);
+  throwIfDeadlineExceeded(deadlineAt);
   if (!plan.plan.size) return { noop: true, beforeBytes: originalStat.size, afterBytes: originalStat.size, images: [], failedCount: plan.failedCount };
   const scannedStat = await fsp.stat(filePath);
   if (scannedStat.size !== originalStat.size || scannedStat.mtimeMs !== originalStat.mtimeMs) {
@@ -792,6 +865,9 @@ const slimThread = async ({ threadId, options, expectedVersion }, phase = () => 
     images: [],
   };
   phase("writing");
+  const temporaryPath = jobId
+    ? path.join(path.dirname(filePath), `.${path.basename(filePath)}.session-image-slimmer-${jobId}.tmp`)
+    : undefined;
   stats.afterBytes = await writeSlimmedFile(filePath, plan.plan, stats, async () => {
     await checkWriterLock(threadId);
     const current = await fsp.stat(filePath);
@@ -805,7 +881,7 @@ const slimThread = async ({ threadId, options, expectedVersion }, phase = () => 
     if (beforeRename.size !== originalStat.size || beforeRename.mtimeMs !== originalStat.mtimeMs) {
       throw new Error("会话文件已被更新，已取消替换");
     }
-  });
+  }, temporaryPath, deadlineAt);
 
   return {
     ...stats,
@@ -813,13 +889,36 @@ const slimThread = async ({ threadId, options, expectedVersion }, phase = () => 
   };
 };
 
+const runDeferredThread = async ({ id, threadId, options, deadlineAt = Date.now() + 22_000 }, phase = () => {}) => {
+  if (typeof id !== "string" || !UUID.test(id)) throw new Error("延迟任务编号无效，已取消处理。");
+  const canonicalId = await resolveThreadId(threadId);
+  await checkWriterLock(canonicalId);
+  const filePath = await resolveRolloutPath(canonicalId);
+  const temporaryPath = path.join(path.dirname(filePath), `.${path.basename(filePath)}.session-image-slimmer-${id}.tmp`);
+  try {
+    const temporaryStat = await fsp.stat(temporaryPath);
+    if (Date.now() - temporaryStat.mtimeMs < 45_000) {
+      const error = new Error("上次启动前处理留下了仍较新的临时文件；为保护会话，本次跳过。请关闭 Codex 后再次启动重试。");
+      error.code = "DEFERRED_TEMP_RECENT";
+      throw error;
+    }
+    await fsp.rm(temporaryPath, { force: true });
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  throwIfDeadlineExceeded(deadlineAt);
+  return slimThread({ threadId: canonicalId, options, jobId: id, deadlineAt }, phase);
+};
+
 export default ({ dataDir, emit, log }) => createJobs({
   dataDir,
+  deferredPath: deferredPath(),
   emit,
   log,
   resolveThreadId,
   inspectThread,
   slimThread,
+  queueDeferredThread,
 });
 
-export { checkWriterLock, markPlan, mergeOptions, resolveThreadId, writeSlimmedFile };
+export { checkWriterLock, markPlan, mergeOptions, resolveThreadId, runDeferredThread, writeSlimmedFile };
