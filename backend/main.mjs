@@ -26,7 +26,7 @@ const DEFAULTS = {
   minCompressBytes: 30720,
 };
 
-const runProcess = (command, args, { timeout = 10000, env } = {}) => new Promise((resolve, reject) => {
+const runProcess = (command, args, { timeout = 10000, env, onReady } = {}) => new Promise((resolve, reject) => {
   const child = spawn(command, args, {
     windowsHide: true,
     env: env ? { ...process.env, ...env } : undefined,
@@ -40,7 +40,16 @@ const runProcess = (command, args, { timeout = 10000, env } = {}) => new Promise
     child.kill();
     reject(new Error(`${command} timed out`));
   }, timeout);
-  child.stdout?.on("data", (chunk) => { stdout += chunk.toString(); });
+  let operation;
+  child.stdout?.on("data", (chunk) => {
+    stdout += chunk.toString();
+    if (onReady && !operation && stdout.includes("locked\n")) {
+      clearTimeout(timer);
+      operation = onReady(() => child.exitCode === null && !child.killed)
+        .then(() => null, error => error)
+        .finally(() => child.stdin.end("\n"));
+    }
+  });
   child.stderr?.on("data", (chunk) => { stderr += chunk.toString(); });
   child.once("error", (error) => {
     if (settled) return;
@@ -48,10 +57,13 @@ const runProcess = (command, args, { timeout = 10000, env } = {}) => new Promise
     clearTimeout(timer);
     reject(error);
   });
-  child.once("close", (code) => {
+  child.once("close", async (code) => {
     if (settled) return;
     settled = true;
     clearTimeout(timer);
+    const error = await operation;
+    if (error) return reject(error);
+    if (onReady && code === 0 && !operation && stdout.trim() === "free") return reject(new Error("未取得会话写入锁。"));
     resolve({ code: code ?? -1, stdout, stderr });
   });
 });
@@ -192,39 +204,59 @@ const resolveThreadId = async (threadRef) => {
   throw new Error("该新建会话尚未生成本地记录，请先发送一条消息或切换会话后再试。");
 };
 
-const checkWriterLock = async (threadId) => {
-  const lockPath = path.join(codexHome(), "thread-writer-locks", `${threadId}.lock`);
-  if (!fs.existsSync(lockPath)) return;
+// 一轮探测只启动一个进程。仅最终写回时持锁等待父进程完成。
+const writerLockStates = async (ids, commit) => {
+  const dir = path.join(codexHome(), "thread-writer-locks");
+  for (const id of ids) validateThreadId(id);
   if (process.platform !== "win32") {
-    throw new Error("检测到会话锁文件，但当前平台无法安全验证系统锁状态；为保护会话，本次未执行。");
+    const free = id => !fs.existsSync(path.join(dir, `${id}.lock`));
+    const states = ids.map(id => free(id) ? "free" : "error");
+    if (commit && states[0] === "free") await commit(() => free(ids[0]));
+    return states;
   }
+  if (!commit && ids.length === 1 && !fs.existsSync(path.join(dir, `${ids[0]}.lock`))) return ["free"];
+  if (commit) await fsp.mkdir(dir, {recursive:true});
+  const script = `
+    $ErrorActionPreference='Stop'
+    foreach ($id in $env:CODEXPP_LOCK_IDS.Split(',')) {
+      $p=[IO.Path]::Combine($env:CODEXPP_LOCK_DIR, "$id.lock")
+      try {
+        $f=[IO.File]::Open($p,'${commit ? "OpenOrCreate" : "Open"}','ReadWrite','ReadWrite')
+      } catch [IO.FileNotFoundException],[IO.DirectoryNotFoundException] {
+        ${commit ? "throw" : "'free'; continue"}
+      } catch [IO.IOException],[UnauthorizedAccessException] {
+        'error'; continue
+      }
+      try {
+        try { $f.Lock(0,1) } catch [IO.IOException] {
+          if (($_.Exception.HResult -band 65535) -eq 33) { 'busy' } else { 'error' }
+          continue
+        }
+        ${commit ? '[Console]::Write("locked`n"); [Console]::Out.Flush(); [void][Console]::ReadLine()' : ""}
+        'free'
+      } finally { $f.Dispose() }
+    }`;
+  const result = await runProcess("powershell.exe", [
+    "-NoProfile",
+    "-NonInteractive",
+    "-Command",
+    script,
+  ], {
+    timeout: 5000,
+    onReady: commit,
+    env: { CODEXPP_LOCK_DIR: dir, CODEXPP_LOCK_IDS:ids.join(",") },
+  });
+  const states = result.stdout.trim().split(/\r?\n/);
+  if (commit && states[0] === "locked") states.shift();
+  if (result.code !== 0 || states.length !== ids.length) throw new Error("未能完整检查会话写入锁。");
+  return states;
+};
 
-  const script = [
-    "$ErrorActionPreference='Stop'",
-    "$p=$env:CODEXPP_LOCK_PATH",
-    "$code=0",
-    "$f=[System.IO.File]::Open($p,[System.IO.FileMode]::Open,[System.IO.FileAccess]::ReadWrite,[System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete)",
-    "try { try { $f.Lock(0,1); $f.Unlock(0,1) } catch [System.IO.IOException] { $code=23 } } finally { $f.Dispose() }",
-    "exit $code",
-  ].join("; ");
-  let result;
-  try {
-    result = await runProcess("powershell.exe", [
-      "-NoProfile",
-      "-NonInteractive",
-      "-Command",
-      script,
-    ], {
-      timeout: 5000,
-      env: { CODEXPP_LOCK_PATH: lockPath },
-    });
-  } catch {
-    throw new Error("无法安全检查会话的系统锁状态；为保护会话，本次未执行。");
-  }
-
-  if (result.code === 0) return;
-  if (result.code === 23) {
-    const error = new Error("Codex 仍持有该会话的系统写入锁。");
+const checkWriterLock = async (threadId, commit) => {
+  const [state] = await writerLockStates([threadId], commit);
+  if (state === "free") return;
+  if (state === "busy") {
+    const error = new Error("会话写入锁被占用，原文件未修改。");
     error.code = "THREAD_LOCKED";
     throw error;
   }
@@ -617,7 +649,8 @@ const markPlan = async (filePath, options, deadlineAt) => {
             dimensions: { width: info.width, height: info.height },
           });
         }
-      } catch {
+      } catch (error) {
+        if (error.code === "DEFERRED_DEADLINE") throw error;
         failedCount += 1;
       }
     }
@@ -690,7 +723,7 @@ const applyPlan = (record, lineNo, plan, stats) => {
   return changed;
 };
 
-const writeSlimmedFile = async (filePath, plan, stats, beforeReplace, temporaryPath, deadlineAt) => {
+const writeSlimmedFile = async (filePath, plan, stats, commit, temporaryPath, deadlineAt) => {
   const directory = path.dirname(filePath);
   const temporary = temporaryPath || path.join(directory, `.${path.basename(filePath)}.${randomId()}.tmp`);
   if (fs.existsSync(temporary)) throw new Error("发现未完成的临时文件；为保护会话，本次未执行。");
@@ -735,11 +768,9 @@ const writeSlimmedFile = async (filePath, plan, stats, beforeReplace, temporaryP
     } finally {
       await handle.close();
     }
-    await beforeReplace();
     throwIfDeadlineExceeded(deadlineAt);
     const { size } = await fsp.stat(temporary);
-    throwIfDeadlineExceeded(deadlineAt);
-    await fsp.rename(temporary, filePath);
+    await commit(temporary);
     return size;
   } catch (error) {
     output.destroy();
@@ -766,15 +797,12 @@ const fileVersion = ({ size, mtimeMs, ctimeMs, ino }) => [size, mtimeMs, ctimeMs
 
 const inspectThread = async ({ threadId, options }, phase = () => {}) => {
   threadId = await resolveThreadId(threadId);
+  let locked = false;
   try {
     await checkWriterLock(threadId);
   } catch (error) {
     if (error.code !== "THREAD_LOCKED") throw error;
-    return {
-      canDefer: true,
-      deferred: true,
-      message: "此会话仍由 Codex 加载，当前无法安全预览。确认后会在下次启动前扫描当时保存的版本并执行瘦身。",
-    };
+    locked = true;
   }
   const filePath = await resolveRolloutPath(threadId);
   const original = await fsp.stat(filePath);
@@ -783,13 +811,14 @@ const inspectThread = async ({ threadId, options }, phase = () => {}) => {
   const plan = await markPlan(filePath, merged);
   const version = fileVersion(original);
   if (fileVersion(await fsp.stat(filePath)) !== version) {
-    throw new Error("扫描期间会话文件发生变化，请重新扫描。");
+    return { canDefer: true, deferred: true, message: "扫描期间记录有更新，可排队或重新扫描。" };
   }
   const beforeBytes = original.size;
   const canSlim = plan.plan.size > 0;
   return {
     canSlim,
-    message: canSlim ? undefined : "当前会话无需瘦身",
+    canDefer: locked && canSlim,
+    message: !canSlim ? "当前会话无需瘦身" : locked ? "立即执行只处理本次预览，若仍被占用则等待写回。选择排队则按解锁时的最新记录处理。" : undefined,
     version,
     beforeBytes,
     toolImages: plan.toolSummary.total,
@@ -806,10 +835,10 @@ const inspectThread = async ({ threadId, options }, phase = () => {}) => {
   };
 };
 
-const queueDeferredThread = async ({ id, threadId, requestedThreadId, title, options, startedAt }) => {
+const queueDeferredThread = async ({ id, threadId, requestedThreadId, title, options, startedAt, expectedVersion }) => {
   threadId = await resolveThreadId(threadId);
   validateThreadId(threadId);
-  const filePath = deferredPath();
+  const filePath = path.join(path.dirname(deferredPath()), `deferred-job-${threadId}.json`);
   let existing;
   try {
     existing = JSON.parse(await fsp.readFile(filePath, "utf8"));
@@ -826,31 +855,51 @@ const queueDeferredThread = async ({ id, threadId, requestedThreadId, title, opt
     requestedThreadId,
     title: typeof title === "string" ? title.slice(0, 90) : "",
     options: mergeOptions(options),
+    expectedVersion,
     status: "queued",
-    message: "已排队；请完全退出 Codex，再通过 Codex++ 启动 Codex。",
+    retryOnUnlock: true,
+    message: "已排队，释放写入锁后自动执行。",
     startedAt,
     queuedAt: new Date().toISOString(),
   };
   await writeJsonAtomic(filePath, deferred);
-  return { deferred: true, message: deferred.message };
+  return { deferred: true, message: deferred.message, retryOnUnlock: true };
 };
 
-const slimThread = async ({ threadId, options, expectedVersion, jobId, deadlineAt }, phase = () => {}) => {
+const slimThread = async ({ threadId, options, expectedVersion, jobId, deadlineAt, prepared }, phase = () => {}) => {
   threadId = await resolveThreadId(threadId);
-  await checkWriterLock(threadId);
+  if (!jobId && !prepared) await checkWriterLock(threadId);
   const filePath = await resolveRolloutPath(threadId);
   const merged = mergeOptions(options);
   const originalStat = await fsp.stat(filePath);
-  if (expectedVersion && expectedVersion !== fileVersion(originalStat)) {
+  const version = fileVersion(originalStat);
+  if (expectedVersion && expectedVersion !== version) {
     throw new Error("预览之后会话文件发生变化，请重新扫描并确认。");
   }
-  phase("preparing");
-  const plan = await markPlan(filePath, merged, deadlineAt);
+  let plan;
+  if (prepared?.version === version && prepared.path === filePath) {
+    plan = prepared.plan;
+  } else {
+    phase("preparing");
+    plan = await markPlan(filePath, merged, deadlineAt);
+  }
   throwIfDeadlineExceeded(deadlineAt);
+  if (fileVersion(await fsp.stat(filePath)) !== version) {
+    const error = new Error("扫描期间会话有更新，需要重新分析。");
+    error.code = "THREAD_CHANGED";
+    throw error;
+  }
   if (!plan.plan.size) return { noop: true, beforeBytes: originalStat.size, afterBytes: originalStat.size, images: [], failedCount: plan.failedCount };
-  const scannedStat = await fsp.stat(filePath);
-  if (scannedStat.size !== originalStat.size || scannedStat.mtimeMs !== originalStat.mtimeMs) {
-    throw new Error("扫描期间会话文件发生变化，请停止请求后重试");
+  if (prepared) {
+    // 只在内存保留压缩结果和定位信息，不缓存原图或会话正文。
+    delete plan.images;
+    for (const {image} of plan.plan.values()) {
+      delete image.value;
+      delete image.source.bytes;
+    }
+    Object.assign(prepared, {version, path:filePath, plan});
+    phase("checking");
+    await checkWriterLock(threadId);
   }
 
   const stats = {
@@ -868,20 +917,20 @@ const slimThread = async ({ threadId, options, expectedVersion, jobId, deadlineA
   const temporaryPath = jobId
     ? path.join(path.dirname(filePath), `.${path.basename(filePath)}.session-image-slimmer-${jobId}.tmp`)
     : undefined;
-  stats.afterBytes = await writeSlimmedFile(filePath, plan.plan, stats, async () => {
-    await checkWriterLock(threadId);
-    const current = await fsp.stat(filePath);
-    if (current.size !== originalStat.size || current.mtimeMs !== originalStat.mtimeMs) {
-      throw new Error("会话文件已被更新，已取消替换");
+  stats.afterBytes = await writeSlimmedFile(filePath, plan.plan, stats, temporary => checkWriterLock(threadId, async held => {
+    throwIfDeadlineExceeded(deadlineAt);
+    if (fileVersion(await fsp.stat(filePath)) !== version) {
+      throw Object.assign(new Error("会话文件已被更新，已取消替换"), {code:"THREAD_CHANGED"});
     }
     phase("committing");
     await clearProjectionCache(threadId);
-    await checkWriterLock(threadId);
-    const beforeRename = await fsp.stat(filePath);
-    if (beforeRename.size !== originalStat.size || beforeRename.mtimeMs !== originalStat.mtimeMs) {
-      throw new Error("会话文件已被更新，已取消替换");
+    if (fileVersion(await fsp.stat(filePath)) !== version) {
+      throw Object.assign(new Error("会话文件已被更新，已取消替换"), {code:"THREAD_CHANGED"});
     }
-  }, temporaryPath, deadlineAt);
+    throwIfDeadlineExceeded(deadlineAt);
+    if (!held()) throw new Error("会话写入锁意外释放，已取消替换。");
+    await fsp.rename(temporary, filePath);
+  }), temporaryPath, deadlineAt);
 
   return {
     ...stats,
@@ -889,10 +938,10 @@ const slimThread = async ({ threadId, options, expectedVersion, jobId, deadlineA
   };
 };
 
-const runDeferredThread = async ({ id, threadId, options, deadlineAt = Date.now() + 22_000 }, phase = () => {}) => {
+const runDeferredThread = async ({ id, threadId, options, expectedVersion, prepared, deadlineAt = Date.now() + 22_000 }, phase = () => {}) => {
   if (typeof id !== "string" || !UUID.test(id)) throw new Error("延迟任务编号无效，已取消处理。");
   const canonicalId = await resolveThreadId(threadId);
-  await checkWriterLock(canonicalId);
+  if (!prepared) await checkWriterLock(canonicalId);
   const filePath = await resolveRolloutPath(canonicalId);
   const temporaryPath = path.join(path.dirname(filePath), `.${path.basename(filePath)}.session-image-slimmer-${id}.tmp`);
   try {
@@ -907,7 +956,7 @@ const runDeferredThread = async ({ id, threadId, options, deadlineAt = Date.now(
     if (error.code !== "ENOENT") throw error;
   }
   throwIfDeadlineExceeded(deadlineAt);
-  return slimThread({ threadId: canonicalId, options, jobId: id, deadlineAt }, phase);
+  return slimThread({ threadId: canonicalId, options, expectedVersion, jobId: id, deadlineAt, prepared }, phase);
 };
 
 export default ({ dataDir, emit, log }) => createJobs({
@@ -916,9 +965,10 @@ export default ({ dataDir, emit, log }) => createJobs({
   emit,
   log,
   resolveThreadId,
+  writerLockStates,
   inspectThread,
   slimThread,
   queueDeferredThread,
 });
 
-export { checkWriterLock, markPlan, mergeOptions, resolveThreadId, runDeferredThread, writeSlimmedFile };
+export { checkWriterLock, writerLockStates, markPlan, mergeOptions, resolveThreadId, runDeferredThread, writeSlimmedFile };

@@ -26,7 +26,7 @@ const readJob = async (filePath) => {
   }
 };
 
-const acquireWorkerLock = async (lockPath) => {
+export const acquireWorkerLock = async (lockPath) => {
   const createLock = async () => {
     let handle;
     try {
@@ -71,41 +71,71 @@ const acquireWorkerLock = async (lockPath) => {
   return createLock();
 };
 
-export default async ({ codexHome, log } = {}) => {
+export async function queuedFiles(dir) {
+  try {
+    const names = await fs.readdir(dir);
+    return names.filter(name => /^deferred-job(?:-[a-f0-9-]{36})?\.json$/i.test(name))
+      .map(name => path.join(dir, name));
+  } catch (error) {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  }
+}
+
+export default async ({ codexHome, log, event } = {}) => {
   if (!codexHome) return;
   const queueDir = path.join(codexHome, "session-image-slimmer");
-  const queuePath = path.join(queueDir, "deferred-job.json");
   const lockPath = path.join(queueDir, "deferred-job.lock");
-  let job;
+  const deadline = Date.now() + 22_000;
   try {
-    job = await readJob(queuePath);
-    if (!job || !["queued", "committing"].includes(job.status)) return;
-    await fs.mkdir(queueDir, { recursive: true });
+    const files = await queuedFiles(queueDir);
+    if (!files.length) return;
     const lock = await acquireWorkerLock(lockPath);
     if (!lock) return;
     try {
-      job = await readJob(queuePath);
-      if (!job || !["queued", "committing"].includes(job.status)) return;
+      const pending = [];
+      for (const file of files) {
+        const job = await readJob(file);
+        if (event === "after" && !job?.retryOnUnlock) continue;
+        if (["queued", "committing"].includes(job?.status)) pending.push({ file, job });
+      }
+      pending.sort((a,b) => (a.job.lastAttemptAt || a.job.startedAt).localeCompare(b.job.lastAttemptAt || b.job.startedAt));
+      for (const {file, job} of pending) {
+        if (Date.now() >= deadline) break;
+        process.env.CODEX_HOME = codexHome;
+        await processQueued(file, job, deadline);
+      }
+    } finally {
+      await lock.close().catch(() => {});
+      await fs.rm(lockPath, { force: true }).catch(() => {});
+    }
+  } catch (error) {
+    try { log?.(`session-image-slimmer deferred task: ${String(error?.message ?? error).slice(0, 300)}`); } catch { /* Startup must continue. */ }
+  }
+};
+
+export async function processQueued(queuePath, job, deadlineAt, phase, prepared) {
       const originalStatus = job.status;
-      const deadlineAt = Date.now() + 22_000;
       const attemptAt = new Date().toISOString();
       job = {
         ...job,
         status: "committing",
-        message: "Codex 启动前正在安全检查并处理排队任务。",
+        waitReason: undefined,
+        message: "正在安全检查并处理排队任务。",
         lastAttemptAt: attemptAt,
       };
       await atomicWrite(queuePath, job);
 
       try {
-        process.env.CODEX_HOME = codexHome;
         const { runDeferredThread } = await import("../backend/main.mjs");
         const result = await runDeferredThread({
           id: job.id,
           threadId: job.threadId,
           options: job.options,
+          expectedVersion: job.expectedVersion,
+          prepared,
           deadlineAt,
-        });
+        }, phase);
         const recovered = originalStatus === "committing" && result.noop;
         job = {
           ...job,
@@ -115,20 +145,15 @@ export default async ({ codexHome, log } = {}) => {
           endedAt: new Date().toISOString(),
         };
       } catch (error) {
-        const retryable = ["THREAD_LOCKED", "DEFERRED_TEMP_RECENT", "DEFERRED_DEADLINE"].includes(error.code);
+        const retryable = ["THREAD_LOCKED", "THREAD_CHANGED", "DEFERRED_TEMP_RECENT", "DEFERRED_DEADLINE"].includes(error.code);
         job = {
           ...job,
           status: retryable ? "queued" : "failed",
+          waitReason: retryable ? error.code : undefined,
           message: String(error?.message ?? error).split(/\r?\n|\s+at\s/)[0].slice(0, 240),
           endedAt: retryable ? null : new Date().toISOString(),
         };
       }
       await atomicWrite(queuePath, job);
-    } finally {
-      await lock.close().catch(() => {});
-      await fs.rm(lockPath, { force: true }).catch(() => {});
-    }
-  } catch (error) {
-    try { log?.(`session-image-slimmer deferred task: ${String(error?.message ?? error).slice(0, 300)}`); } catch { /* Startup must continue. */ }
-  }
-};
+      return job;
+}

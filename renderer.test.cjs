@@ -15,7 +15,7 @@ test("bounded side panel shows confirmation, progress, result and reopened histo
     page.setDefaultTimeout(4000);
     await page.setContent('<main style="display:flex;padding-top:36px"><div id="thread" style="flex:1"></div><aside hidden style="width:390px;height:450px;border-left:1px solid"><header class="panel-head" style="height:42px;display:flex;align-items:center;padding:0 12px;gap:4px"><span role="heading">图片瘦身</span><button aria-label="关闭">×</button></header><div id="panel-content" style="height:calc(100% - 42px)"></div></aside></main>');
     await page.evaluate(() => {
-      const id = "01a207e7-3810-7942-989b-479a8b36ba93";
+      const id = "22222222-2222-2222-2222-222222222222";
       const thread = document.querySelector("#thread");
       thread.innerHTML = `<div data-codex-plus-side-panel-toggles><button data-codex-plus-ext="user:session-image-slimmer">图片瘦身</button><button>其他</button></div>
         <header style="position:fixed;inset:0 0 auto;height:36px"><div role="menubar" style="width:300px">文件 编辑</div></header>
@@ -31,8 +31,11 @@ test("bounded side panel shows confirmation, progress, result and reopened histo
       const content = document.querySelector("#panel-content");
       const history = [];
       const events = {};
+      window.pushJob = job => events.jobChanged(job);
+      window.checkLock = entry => events.lockChecked(entry);
       window.toasts = [];
       window.jobs = [];
+      window.woke = [];
       window.codexPlus = {
         extension({ apply }) {
           apply({
@@ -47,7 +50,15 @@ test("bounded side panel shows confirmation, progress, result and reopened histo
             backend: {
               on(name, callback) { events[name] = callback; },
               async call(method, input) {
-                if (method === "listJobs") return { active: null, history: [...history] };
+                if (method === "wakeQueue") { window.woke.push(input.threadId); return true; }
+                if (method === "runDeferred" || method === "cancelDeferred") {
+                  window.lastQueueCall = {method,id:input.id};
+                  const job = history.find(row => row.id === input.id);
+                  return method === "runDeferred"
+                    ? {...job,lastAttemptAt:new Date().toISOString(),checkedAt:new Date().toISOString(),retryOnUnlock:true,preparedCount:2,message:"系统锁仍被占用"}
+                    : {...job,status:"cancelled"};
+                }
+                if (method === "listJobs") { window.loaded=true; return { active: null, history: [...history] }; }
                 if (method === "getJob") return window.jobs.findLast(({ id }) => id === input.id);
                 if (method === "deleteHistory") {
                   const removed = history.filter((job) => input.id === undefined || job.id === input.id);
@@ -80,6 +91,7 @@ test("bounded side panel shows confirmation, progress, result and reopened histo
       };
     });
     await page.addScriptTag({ path: path.join(__dirname, "renderer.js") });
+    assert.equal(await page.evaluate(()=>window.loaded),true);
     assert.equal(await page.locator("[data-codex-plus-side-panel-toggles] button").filter({hasText:"其他"}).innerText(), "其他");
     const launch = page.getByRole("button", { name: "图片瘦身" });
     const checkPosition = async (right) => {
@@ -162,7 +174,7 @@ test("bounded side panel shows confirmation, progress, result and reopened histo
     }, "preview"));
     await page.getByText("当前会话仍由 Codex 加载").waitFor();
     assert.equal(await page.getByText(/预计压缩 undefined/).count(), 0);
-    const defer = page.getByRole("button", { name: "排队并在下次启动前执行" });
+    const defer = page.getByRole("button", { name: "排队，解锁后执行" });
     await defer.waitFor();
     await page.getByRole("button", { name: "暂不排队" }).waitFor();
     assert.equal(await page.getByRole("button", { name: "取消预览" }).count(), 0);
@@ -185,6 +197,69 @@ test("bounded side panel shows confirmation, progress, result and reopened histo
     await completed.click();
     assert.equal(await page.locator(".sis-detail").count(), 1);
     assert.equal(await page.getByText(/已排队；请完全退出/).count(), 0);
+    assert.ok(await page.locator(".sis-body").evaluate(el => el.scrollWidth <= el.clientWidth));
+    await page.getByRole("button",{name:"当前任务"}).click();
+    await page.evaluate(()=>{
+      const thread=document.querySelector("#thread");
+      thread.setAttribute("data-app-action-sidebar-thread-id","local:11111111-1111-1111-1111-111111111111");
+      thread.setAttribute("data-app-action-sidebar-thread-title","Second");
+      window.scanUI();
+    });
+    await page.getByText("Second",{exact:true}).waitFor();
+    await page.getByRole("button",{name:"扫描当前会话"}).click();
+    assert.equal(await page.evaluate(()=>window.jobs.at(-1).threadId),"11111111-1111-1111-1111-111111111111");
+    await page.evaluate(()=>window.finishJob({version:"v2",canDefer:true,toolImagesToOmit:2,images:[]},"preview"));
+    await page.getByText(/预计压缩 0 张 · 占位 2 张/).waitFor();
+    await page.getByRole("button",{name:"立即执行"}).waitFor();
+    await page.evaluate(()=>window.pushJob({id:"demo",threadId:"22222222-2222-2222-2222-222222222222",title:"产品原型与界面截图整理",status:"running",phase:"checking",background:true}));
+    assert.equal(await defer.isDisabled(),true);
+    await page.evaluate(()=>window.pushJob({id:"demo",threadId:"22222222-2222-2222-2222-222222222222",title:"产品原型与界面截图整理",status:"waiting",retryOnUnlock:true,background:true}));
+    assert.equal(await defer.isEnabled(),true);
+    assert.equal(await page.locator(".sis-title").innerText(),"Second");
+    await defer.click();
+    await page.evaluate(()=>window.finishJob(null,"waiting"));
+    await page.evaluate(()=>{
+      document.querySelector("#thread").setAttribute("data-app-action-sidebar-thread-id","local:22222222-2222-2222-2222-222222222222");
+      window.scanUI();
+    });
+    await page.getByText("产品原型与界面截图整理",{exact:true}).waitFor();
+    await page.getByText(/每 5 分钟自动检查/).waitFor();
+    await page.getByRole("button",{name:"取消排队"}).waitFor();
+    await page.getByRole("button",{name:"任务历史"}).click();
+    assert.equal(await page.getByRole("button",{name:"管理排队任务"}).count(),0);
+    const run = page.getByRole("button",{name:"立即执行"});
+    const cancel = page.getByRole("button",{name:"取消排队"});
+    assert.equal(await run.count(),2);
+    assert.equal(await cancel.count(),2);
+    const secondId = await page.evaluate(()=>window.jobs.at(-1).id);
+    await run.first().click();
+    assert.deepEqual(await page.evaluate(()=>window.lastQueueCall),{method:"runDeferred",id:secondId});
+    await page.getByText(/已准备 2 张图片/).waitFor();
+    await page.getByText(/检查：写入锁被占用/).waitFor();
+    const seen=await page.evaluate(id=>{
+      const before=window.toasts.length;
+      const focused=document.activeElement;
+      window.checkLock({ids:[id],checkedAt:"2026-12-14T17:23:45Z"});
+      return before===window.toasts.length && focused===document.activeElement;
+    },secondId);
+    assert.equal(seen,true);
+    await page.getByText(/:23:45/).waitFor();
+    assert.match(await launch.getAttribute("title"),/2 个排队 · 最近检查 .*:23:45/);
+    await page.evaluate(()=>{
+      document.querySelector("#thread").setAttribute("data-app-action-sidebar-thread-id","local:11111111-1111-1111-1111-111111111111");
+      window.scanUI();
+    });
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+    await page.evaluate(()=>{
+      document.querySelector("#thread").setAttribute("data-app-action-sidebar-thread-id","local:22222222-2222-2222-2222-222222222222");
+      window.scanUI();
+    });
+    await page.waitForFunction(()=>window.woke.includes("11111111-1111-1111-1111-111111111111"));
+    assert.deepEqual(await page.evaluate(()=>window.woke),["11111111-1111-1111-1111-111111111111"]);
+    await cancel.last().click();
+    assert.deepEqual(await page.evaluate(()=>window.lastQueueCall),{method:"cancelDeferred",id:"demo"});
+    assert.equal(await run.count(),1);
+    assert.equal(await cancel.count(),1);
     assert.ok(await page.locator(".sis-body").evaluate(el => el.scrollWidth <= el.clientWidth));
     if (process.env.SIS_PREVIEWS) {
         await page.addStyleTag({content:".sis-titlebar{visibility:hidden}"});

@@ -3,7 +3,7 @@
   const lightning = `<svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M14.6 1.2 4.5 13.1h6.1l-1 9.7 9.9-13h-6.1l1.2-8.6Z" fill="#ffd43b" stroke="#d62828" stroke-width="1.25" stroke-linejoin="round"/></svg>`;
   const labels = {
     running: "运行中", preview: "等待确认", done: "瘦身完成",
-    waiting: "等待下次启动", noop: "无需瘦身", failed: "任务未完成",
+    waiting: "已排队", noop: "无需瘦身", failed: "任务未完成",
     interrupted: "任务中断", cancelled: "已取消",
   };
   const phases = {
@@ -45,7 +45,9 @@
       let container;
       let tab = "task";
       let target;
+      let visibleThread;
       let current;
+      let backgroundJob;
       let history = [];
       let selected;
       let page = 0;
@@ -61,6 +63,7 @@
       let stopStatusCheck;
       let themeButton;
       let themeHeader;
+      const launch = node("button", null, "sis-launch");
       const notified = new Set();
 
       ctx.effect(() => {
@@ -88,7 +91,8 @@
           .sis-body{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;padding:16px 3px 0;overflow-wrap:anywhere}
           .sis-body > *{margin:0 0 10px}
           .sis-control,.sis-job{appearance:none;color:inherit;font:inherit;cursor:pointer;border:1px solid var(--codex-plus-border,#8885);border-radius:6px;background:transparent;padding:6px 9px;min-height:28px}
-          .sis-control:hover,.sis-job:hover,.sis-control[aria-pressed=true]{background:var(--codex-plus-bg-elevated,#8882)}
+          .sis-control:hover,button.sis-job:hover,.sis-control[aria-pressed=true]{background:var(--codex-plus-bg-elevated,#8882)}
+          div.sis-job{cursor:default;grid-template-columns:minmax(0,1fr)}
           .sis-control:focus-visible,.sis-job:focus-visible{outline:2px solid #5298dc;outline-offset:1px}
           .sis-control:disabled{opacity:.5;cursor:default}
           .sis-primary{background:#2a69a8;color:#fff;border-color:#2a69a8}
@@ -116,6 +120,7 @@
           .sis-status > *+*{margin-top:9px}
           .sis-list{display:grid;grid-template-columns:minmax(0,1fr)}
           .sis-item{min-width:0;border-bottom:1px solid var(--line)}
+          .sis-item>.sis-actions{margin:6px 0 12px}
           .sis-entry{display:flex;align-items:center;gap:8px;min-width:0}
           .sis-job{display:grid;grid-template-columns:minmax(0,1fr) 14px;align-items:center;gap:5px 10px;flex:1;min-width:0;text-align:left;padding:12px 4px;border:0}
           .sis-delete{display:inline-flex;align-items:center;justify-content:center;flex:0 0 28px;width:28px;height:28px;padding:0;border:0;border-radius:5px;background:transparent;color:inherit;opacity:.65;cursor:pointer}
@@ -124,7 +129,7 @@
           .sis-delete:focus-visible,.sis-theme-toggle:focus-visible{outline:2px solid #5298dc;outline-offset:1px}
           .sis-job .sis-clip{font-weight:600;font-size:14px}
           .sis-job .sis-row-head{grid-column:1;justify-content:flex-start;font-size:12px}
-          .sis-job:after{content:"";grid-column:2;grid-row:1/3;width:7px;height:7px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(45deg);opacity:.7}
+          button.sis-job:after{content:"";grid-column:2;grid-row:1/3;width:7px;height:7px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(45deg);opacity:.7}
           .sis-job[aria-expanded=true]:after{transform:rotate(225deg)}
           .sis-detail{padding:0 4px 12px;min-width:0}
           .sis-detail>.sis-summary,.sis-actions+.sis-summary{margin-top:20px}
@@ -164,7 +169,7 @@
           .map((key) => [key, ctx.config[key]]),
       );
 
-      const isBusy = () => pending || current?.status === "running";
+      const isBusy = () => pending || !!backgroundJob || current?.status === "running";
 
       function drawImages(body, images = [], preview = false) {
         if (!images.length) return;
@@ -204,8 +209,10 @@
       function stateLine(job) {
         const row = node("span", null, "sis-row-head");
         const deferred = job.status === "preview" && (job.result?.deferred || job.result?.canDefer);
-        const state = node("span", deferred ? "等待排队确认" : labels[job.status], "sis-state");
+        const waiting = job.status === "waiting" && job.checkedAt;
+        const state = node("span", deferred ? "等待排队确认" : waiting ? "等待写回" : labels[job.status], "sis-state");
         state.dataset.status = job.status;
+        if (job.status === "waiting") state.dataset.sisWaiting = job.id;
         row.append(state, node("span", time(job.startedAt), "sis-muted"));
         return row;
       }
@@ -214,12 +221,16 @@
         const status = node("div", null, "sis-status");
         status.setAttribute("role", job.status === "failed" ? "alert" : "status");
         if (!historyDetail) status.append(stateLine(job));
+        if (job.status === "waiting") {
+          if (!historyDetail) body.append(status);
+          return;
+        }
         if (job.status === "running") status.append(node("div", phases[job.phase], "sis-caption"));
         if (job.message && !(job.status === "done" && job.message.startsWith("已排队"))) status.append(node("div", job.message, "sis-caption"));
         if (job.historyWarning) status.append(node("div", job.historyWarning, "sis-caption"));
         const result = job.result;
         if (result) {
-          if (result.deferred === true || result.canDefer === true) {
+          if (result.deferred === true || (result.canDefer && !result.version)) {
             status.append(node("div", result.message || "当前会话仍由 Codex 加载。确认后会将任务排入下次启动前处理。", "sis-caption"));
             body.append(status);
             return;
@@ -240,6 +251,7 @@
             ? `预计压缩 ${Number(result.imagesToCompress ?? 0)} 张 · 占位 ${(result.toolImagesToOmit ?? 0) + (result.userImagesToOmit ?? 0)} 张`
             : `压缩 ${(result.toolImagesCompressed ?? 0) + (result.userImagesCompressed ?? 0)} 张 · 占位 ${(result.toolImagesOmitted ?? 0) + (result.userImagesOmitted ?? 0)} 张`;
           status.append(node("div", counts, "sis-caption"));
+          if (result.message) status.append(node("div", result.message, "sis-caption"));
           if (result.failedCount) status.append(node("div", `${result.failedCount} 张解码失败，保持原样。`, "sis-caption"));
           if (result.skippedSmallImages) status.append(node("div", `跳过小图 ${result.skippedSmallImages} 张。`, "sis-caption"));
           if (job.status === "done") status.append(node("div", "重新打开会话后可读取优化结果。", "sis-caption"));
@@ -247,7 +259,16 @@
         body.append(status);
       }
 
+      function updateLaunchTitle() {
+        const queued = history.filter(job => job.status === "waiting" &&
+          job.id !== backgroundJob?.id && !(current?.status === "running" && current.id === job.id));
+        const checked = queued.map(job => job.checkedAt).filter(Boolean).sort().at(-1);
+        launch.title = "图片瘦身" + (queued.length ? ` · ${queued.length} 个排队` : "") +
+          (checked ? ` · 最近检查 ${new Date(checked).toLocaleTimeString()}` : "");
+      }
+
       function draw() {
+        updateLaunchTitle();
         if (!container?.isConnected) return;
         const oldBody = container.querySelector(".sis-body");
         const scrollTop = oldBody?.scrollTop ?? 0;
@@ -293,7 +314,7 @@
           if (current?.status === "preview") {
             const deferred = current.result?.deferred === true || current.result?.canDefer === true;
             const execute = button(
-              deferred ? "排队并在下次启动前执行" : "确认瘦身",
+              deferred ? "排队，解锁后执行" : "确认瘦身",
               () => void start(deferred ? "defer" : "run"),
               "sis-primary",
             );
@@ -305,8 +326,14 @@
             });
             cancel.disabled = isBusy();
             actions.append(execute, cancel);
+            if (deferred && current.result.version) {
+              const retry = button("立即执行", () => void start("run"));
+              retry.disabled = isBusy();
+              actions.prepend(retry);
+            }
           } else if (current?.status === "waiting") {
-            actions.append(button("取消排队", () => void cancelDeferred(), "sis-primary"));
+            body.append(node("div", current.expectedVersion ? "仅处理确认时的版本，会话变化后需重新扫描。" : "按排队时的设置处理此会话的最新记录。", "sis-caption"));
+            queueButtons(actions, current);
           } else if (!isBusy()) {
             actions.append(button("扫描当前会话", () => {
               const selection = currentTarget();
@@ -343,18 +370,29 @@
             remove.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4h8v2m3 0-.9 14H5.9L5 6"/><path d="M10 11v5m4-5v5"/></svg>';
             remove.disabled = isBusy() || loadingHistory || !removable(job);
             remove.onclick = () => void deleteHistory(job.id);
-            const entry = button("", () => {
+            const entry = job.status === "waiting" ? node("div", null, "sis-job") : button("", () => {
               selected = expanded ? null : job.id;
               page = 0;
               draw();
               container.querySelectorAll(".sis-job")[history.indexOf(job)]?.focus();
             }, "sis-job");
-            entry.setAttribute("aria-expanded", String(expanded));
+            if (job.status !== "waiting") entry.setAttribute("aria-expanded", String(expanded));
             entry.title = truncate(job.title || job.threadId);
-            entry.append(node("span", entry.title, "sis-clip"), stateLine(job));
-            row.append(remove, entry);
+            const running = backgroundJob?.id === job.id ? backgroundJob :
+              job.id === current?.id && current.status === "running" ? current : null;
+            entry.append(node("span", entry.title, "sis-clip"), stateLine(running || job));
+            if (job.status !== "waiting") row.append(remove);
+            row.append(entry);
             item.append(row);
-            if (expanded) {
+            if (job.status === "waiting") {
+              if (running) item.append(node("div", phases[running.phase], "sis-caption"));
+              if (!running) {
+                const controls = node("div", null, "sis-actions");
+                queueButtons(controls, job);
+                item.append(controls);
+              }
+            }
+            if (expanded && job.status !== "waiting") {
               const detail = node("div", null, "sis-detail");
               drawJob(detail, job, true);
               drawImages(detail, job.result?.images);
@@ -371,19 +409,26 @@
       }
 
       function receive(job) {
-        if (!job || (current?.id === job.id && current.status === job.status && current.status !== "running")) return;
+        if (!job || (current?.id === job.id && current.status === job.status && !["running","waiting"].includes(job.status))) return;
         refreshVersion += 1;
-        current = job;
-        target = { id: job.threadId, title: job.title };
-        errorText = "";
+        if (job.background) {
+          backgroundJob = job.status === "running" ? job : null;
+          if (job.status !== "running") notified.delete(job.id);
+        }
+        if (!job.background || current?.id === job.id) {
+          current = job;
+          target = { id: job.threadId, title: job.title };
+          errorText = "";
+        }
         if (job.status !== "running" && job.status !== "preview") {
-          history = [job, ...history.filter(({ id }) => id !== job.id)].slice(0, 30);
+          history = [job, ...history.filter(({ id }) => id !== job.id)];
           if (!notified.has(job.id)) {
             notified.add(job.id);
             const summary = job.status === "done"
               ? `图片瘦身完成，节省 ${bytes(Math.max(0, job.result.beforeBytes - job.result.afterBytes))}`
               : job.status === "waiting"
-                ? "已排队；完全退出 Codex 后再通过 Codex++ 启动即可执行"
+                ? job.preparedCount ? `已准备 ${job.preparedCount} 张图片，解锁后自动写回` :
+                  job.lastAttemptAt ? job.message : "已排队，释放写入锁后自动执行"
                 : `图片瘦身 · ${labels[job.status]}${job.message ? `：${job.message}` : ""}`;
             ctx.toast(summary, {
               type: job.status === "done" ? "success" : ["noop", "waiting", "cancelled"].includes(job.status) ? "info" : "warn",
@@ -400,25 +445,45 @@
       }
 
       ctx.backend.on("jobChanged", receive);
+      const lockMessage = value => `${new Date(value).toLocaleTimeString()} 检查：写入锁被占用。`;
+      ctx.backend.on("lockChecked", ({ids, checkedAt}) => {
+        const busy = new Set(ids);
+        for (const job of [current, ...history]) {
+          if (job?.status === "waiting" && busy.has(job.id)) job.checkedAt = checkedAt;
+        }
+        updateLaunchTitle();
+        if (!container?.isConnected) return;
+        for (const el of container.querySelectorAll("[data-sis-waiting]")) {
+          if (!busy.has(el.dataset.sisWaiting)) continue;
+          el.textContent = el.dataset.status === "waiting" ? "等待写回" : lockMessage(checkedAt);
+        }
+      });
+      ctx.backend.on("retryError", message => {
+        errorText = `自动重试检查失败：${message}`;
+        draw();
+      });
 
       function watchStatus() {
         stopStatusCheck?.();
         stopStatusCheck = null;
-        if (current?.status !== "running") return;
-        const id = current.id;
+        const running = backgroundJob || current;
+        if (running?.status !== "running") return;
+        const id = running.id;
+        const stillRunning = () => (backgroundJob || current)?.id === id && (backgroundJob || current).status === "running";
         stopStatusCheck = ctx.setTimeout(async () => {
-          if (current?.id !== id || current.status !== "running") return;
+          if (!stillRunning()) return;
           try {
             const job = await ctx.backend.call("getJob", { id });
-            if (current?.id !== id || current.status !== "running") return;
+            if (!stillRunning()) return;
             if (job) receive(job);
             else {
-              current = { ...current, status: "interrupted", message: "后台已重启，任务结果需要重新确认。" };
+              backgroundJob = null;
+              if (current?.id === id) current = { ...current, status: "interrupted", message: "后台已重启，任务结果需要重新确认。" };
               draw();
               void refresh();
             }
           } catch (error) {
-            if (current?.id !== id || current.status !== "running") return;
+            if (!stillRunning()) return;
             errorText = `暂时无法读取任务状态。${shortError(error)}`;
             draw();
             watchStatus();
@@ -435,14 +500,24 @@
           const snapshot = await ctx.backend.call("listJobs");
           if (version === refreshVersion) {
             history = snapshot.history;
-            if (snapshot.active) receive(snapshot.active);
+            if (snapshot.active) {
+              if (snapshot.active.background) history.unshift(snapshot.active);
+              receive(snapshot.active);
+            }
+            else if (backgroundJob) {
+              const finished = history.find(row => row.id === backgroundJob.id);
+              backgroundJob = null;
+              if (finished) receive({ ...finished, background: true });
+            }
+            else if (!current && !pending && target) current = waitingFor(target.id);
+            else if (current?.status === "waiting") current = history.find(job => job.id === current.id);
             else if (current?.status === "running") {
               const finished = [snapshot.latest, ...history].find((job) => job?.id === current.id);
               if (finished) receive(finished);
             }
           } else {
             const ids = new Set(history.map(({ id }) => id));
-            history = [...history, ...snapshot.history.filter(({ id }) => !ids.has(id))].slice(0, 30);
+            history = [...history, ...snapshot.history.filter(({ id }) => !ids.has(id))];
           }
           historyLoaded = true;
         } catch (error) {
@@ -472,8 +547,15 @@
           const job = await ctx.backend.call("startJob", {
             mode, threadId: selection.id, title: selection.title,
             options: previewOptions, expectedVersion,
+            waitForWrite: mode === "run" && current?.result?.canDefer === true,
           });
-          if (version === refreshVersion) current = job;
+          if (version === refreshVersion) {
+            current = job;
+            if (job.status === "waiting") {
+              autoRun = false;
+              target = { id: job.threadId, title: job.title };
+            }
+          }
         } catch (error) {
           errorText = shortError(error);
           autoRun = false;
@@ -494,13 +576,34 @@
         }
       }
 
-      async function cancelDeferred() {
-        if (pending || current?.status !== "waiting") return;
+      function queueButtons(controls, job) {
+        const hint = node("div", null, "sis-caption");
+        if (job.expectedVersion && tab === "history") hint.append(node("div", "仅处理已确认的预览版本。"));
+        if (job.preparedCount) hint.append(node("div", `已准备 ${job.preparedCount} 张图片，尚未写回。`));
+        const status = node("div", job.checkedAt ? lockMessage(job.checkedAt) :
+          job.lastAttemptAt && job.message && !job.message.startsWith("Codex 仍加载") ? `上次尝试：${job.message}` : "");
+        status.dataset.sisWaiting = job.id;
+        hint.append(status);
+        hint.append(node("div", job.retryOnUnlock
+          ? "每 5 分钟自动检查，解锁后写回。"
+          : "点立即执行后若仍被占用，将在解锁后自动重试。"));
+        hint.style.flexBasis = "100%";
+        controls.append(hint);
+        controls.append(button("立即执行", () => void manageQueue("runDeferred", job.id), "sis-primary"),
+          button("取消排队", () => void manageQueue("cancelDeferred", job.id)));
+        for (const control of controls.querySelectorAll("button")) control.disabled = isBusy() || loadingHistory;
+      }
+
+      async function manageQueue(method, id) {
+        if (isBusy() || loadingHistory) return;
+        notified.delete(id);
+        errorText = "";
+        const version = refreshVersion;
         pending = true;
         draw();
         try {
-          const job = await ctx.backend.call("cancelDeferred", { id: current.id });
-          receive(job);
+          const job = await ctx.backend.call(method, { id });
+          if (version === refreshVersion) receive(job);
         } catch (error) {
           errorText = shortError(error);
           ctx.toast(errorText, { type: "warn" });
@@ -536,12 +639,38 @@
 
       function scan(selection) {
         if (isBusy()) return;
+        visibleThread = currentTarget()?.id;
         tab = "task";
         target = selection;
         current = null;
         previewOptions = options();
         autoRun = ctx.config.confirmBeforeRun === false;
         return start("scan");
+      }
+
+      const waitingFor = id => history.find(job => job.status === "waiting" &&
+        (job.threadId === id || job.requestedThreadId === id));
+
+      // 页面刷新或拓展重载会停止后台；恢复队列不应依赖用户再次打开面板。
+      void refresh();
+
+      function followThread() {
+        if (isBusy() || !container?.isConnected) return;
+        const selection = currentTarget();
+        if (!selection || selection.id === visibleThread) return;
+        const previous = waitingFor(visibleThread);
+        if (visibleThread && previous?.retryOnUnlock) {
+          ctx.setTimeout(() => {
+            void ctx.backend.call("wakeQueue", {threadId:previous.threadId}).catch(error => ctx.fail(error));
+          }, 750);
+        }
+        visibleThread = selection.id;
+        target = selection;
+        autoRun = false;
+        errorText = "";
+        page = 0;
+        current = waitingFor(selection.id);
+        draw();
       }
 
       function showMissingTarget() {
@@ -559,6 +688,7 @@
         width: 390,
         render({ container: nextContainer }) {
           container = nextContainer;
+          followThread();
           installThemeButton();
           draw();
           void refresh();
@@ -601,7 +731,6 @@
       }
 
       ctx.effect(() => {
-        const launch = node("button", null, "sis-launch");
         launch.type = "button";
         launch.title = "图片瘦身";
         launch.setAttribute("aria-label", launch.title);
@@ -628,6 +757,7 @@
         const observer = new ResizeObserver(schedule);
         function place() {
           frame = 0;
+          followThread();
           const menu = document.querySelector('[role="menubar"]');
           const bar = menu?.parentElement;
           const token = document.getElementById("codex-daily-token-usage");
