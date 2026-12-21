@@ -6,6 +6,41 @@ const test = require("node:test");
 const modules = path.join(os.homedir(), ".cache", "codex-runtimes", "codex-primary-runtime", "dependencies", "node", "node_modules");
 const { chromium } = require(path.join(modules, "playwright"));
 
+test("placement avoids existing toolbar controls and accepts a late usage button just once", async t => {
+  const browser = await chromium.launch({
+    executablePath: process.env.SIS_TEST_BROWSER || "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 970, height: 510 } });
+  await page.setContent(`<header style="position:fixed;inset:0 0 auto;height:36px">
+    <div role="menubar" style="width:300px">菜单</div>
+    <button style="position:absolute;top:2px;left:800px;width:38px;height:30px">其他</button>
+  </header>`);
+  await page.evaluate(() => {
+    window.codexPlus = { extension: ({apply}) => apply({
+      effect: fn => fn(), backend: {on() {}}, registerSidePanel() {}, registerRowAction() {},
+      onScan: fn => { window.scanUI = fn; }, listen() {},
+    }) };
+  });
+  await page.addScriptTag({ path: path.join(__dirname, "renderer.js") });
+  const right = () => page.locator(".sis-launch").evaluate(el => el.getBoundingClientRect().right, null, {timeout:2000});
+  assert.equal(await right(), 792);
+  await page.evaluate(async () => {
+    document.body.insertAdjacentHTML("beforeend", `<div id="codex-daily-token-usage" style="position:fixed;right:132px;top:2px;width:108px;height:31px"></div>
+      <section id="codex-daily-token-usage-panel" style="position:fixed;top:10px;left:510px;width:320px;height:460px;z-index:99"><div style="height:36px">明细</div></section>`);
+    window.scanUI();
+    await new Promise(resolve => requestAnimationFrame(resolve));
+  });
+  assert.equal(await right(), 722);
+  await page.evaluate(async () => {
+    document.getElementById("codex-daily-token-usage-panel").remove();
+    document.getElementById("codex-daily-token-usage").style.width = "98px";
+    window.scanUI();
+    await new Promise(resolve => requestAnimationFrame(resolve));
+  });
+  assert.equal(await right(), 722);
+});
+
 test("bounded side panel shows confirmation, progress, result and reopened history", async () => {
   const browser = await chromium.launch({
     executablePath: process.env.SIS_TEST_BROWSER || "C:/Program Files/Google/Chrome/Application/chrome.exe",
@@ -13,7 +48,16 @@ test("bounded side panel shows confirmation, progress, result and reopened histo
   try {
     const page = await browser.newPage({ viewport: { width: 970, height: 510 } });
     page.setDefaultTimeout(4000);
-    await page.setContent('<main style="display:flex;padding-top:36px"><div id="thread" style="flex:1"></div><aside hidden style="width:390px;height:450px;border-left:1px solid"><header class="panel-head" style="height:42px;display:flex;align-items:center;padding:0 12px;gap:4px"><span role="heading">图片瘦身</span><button aria-label="关闭">×</button></header><div id="panel-content" style="height:calc(100% - 42px)"></div></aside></main>');
+    await page.setContent(`<style>
+      .codex-plus-side-panel-header{display:flex;align-items:center;height:40px;padding:0 8px 0 14px;gap:8px;border-bottom:1px solid #ddd}
+      .codex-plus-side-panel-title{flex:1;min-width:0;font-size:13px;font-weight:600;white-space:nowrap}
+      .codex-plus-side-panel-close{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;border:0;border-radius:8px;background:transparent;color:#191a1d}
+    </style><main style="display:flex;padding-top:36px"><div id="thread" style="flex:1"></div>
+      <aside class="codex-plus-side-panel" hidden style="width:390px;height:450px;border-left:1px solid">
+        <div class="codex-plus-side-panel-header"><span class="codex-plus-side-panel-title">图片瘦身</span>
+          <button class="codex-plus-side-panel-close" aria-label="关闭"><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6"/></svg></button>
+        </div><div id="panel-content" class="codex-plus-side-panel-body" style="height:calc(100% - 41px)"></div>
+      </aside></main>`);
     await page.evaluate(() => {
       const id = "01a207e7-3810-7942-989b-479a8b36ba93";
       const thread = document.querySelector("#thread");
@@ -49,6 +93,14 @@ test("bounded side panel shows confirmation, progress, result and reopened histo
               async call(method, input) {
                 if (method === "listJobs") return { active: null, history: [...history] };
                 if (method === "getJob") return window.jobs.findLast(({ id }) => id === input.id);
+                if (method === "cancelDeferred") {
+                  const index = history.findIndex(job => job.id === input.id && job.status === "waiting");
+                  if (index < 0) throw new Error("unexpected cancellation");
+                  const cancelled = {...history[index], status:"cancelled", result:undefined};
+                  history[index] = cancelled;
+                  events.jobChanged(cancelled);
+                  return cancelled;
+                }
                 if (method === "deleteHistory") {
                   const removed = history.filter((job) => input.id === undefined || job.id === input.id);
                   const ids = removed.map((job) => job.id);
@@ -65,6 +117,7 @@ test("bounded side panel shows confirmation, progress, result and reopened histo
               const open = () => { panel.hidden = false; render({ container: content, close }); };
               window.openPanel = open;
               window.closePanel = close;
+              panel.querySelector(".codex-plus-side-panel-close").onclick = close;
               return { open, close };
             },
             onScan(callback) { window.scanUI = callback; },
@@ -88,30 +141,51 @@ test("bounded side panel shows confirmation, progress, result and reopened histo
       assert.equal((await launch.boundingBox()).y, 3);
     };
     await checkPosition(722);
-    await page.locator("#codex-daily-token-usage").evaluate(el => { el.style.width = "148px"; window.scanUI(); });
-    await checkPosition(682);
-    await page.evaluate(() => {
-      document.querySelector("header").insertAdjacentHTML("beforeend", '<button style="position:absolute;top:2px;left:640px;width:42px;height:30px">其他</button>');
+    const scan = () => page.evaluate(async () => {
       window.scanUI();
+      await new Promise(resolve => requestAnimationFrame(resolve));
     });
-    await checkPosition(632);
-    await page.setViewportSize({ width: 600, height: 510 });
+    const initial = await launch.boundingBox();
+    await page.evaluate(() => {
+      document.body.insertAdjacentHTML("beforeend", `<section id="codex-daily-token-usage-panel" style="position:fixed;right:132px;top:10px;width:350px;height:450px;z-index:200;background:white">
+        <div style="height:40px">今日 Token 用量</div></section>`);
+    });
+    await scan();
+    assert.deepEqual(await launch.boundingBox(), initial);
+    assert.equal(await page.evaluate(() => document.elementFromPoint(700, 20).textContent), "今日 Token 用量");
+    await page.locator("#codex-daily-token-usage-panel").evaluate(el => el.remove());
+    await page.evaluate(() => document.body.insertAdjacentHTML("beforeend", '<div id="overlay" style="position:fixed;top:0;left:570px;width:180px;height:36px;z-index:100">临时浮层</div>'));
+    await scan();
+    assert.deepEqual(await launch.boundingBox(), initial);
+    await page.locator("#overlay").evaluate(el => el.remove());
+    await scan();
+    assert.deepEqual(await launch.boundingBox(), initial);
+    await page.setViewportSize({ width: 550, height: 510 });
     await launch.waitFor({state:"detached", timeout:2000});
-    await page.evaluate(() => {
-      document.querySelector("#codex-daily-token-usage").remove();
-      window.scanUI();
-    });
-    await checkPosition(468);
+    await page.setViewportSize({ width: 860, height: 510 });
+    await checkPosition(612);
     await page.setViewportSize({ width: 970, height: 510 });
-    await checkPosition(838);
+    await checkPosition(722);
     await launch.click();
     const theme = page.getByRole("button", { name: /切换到深色主题|切换到浅色主题/ });
     await theme.waitFor();
+    const close = page.getByRole("button", {name:"关闭", exact:true});
+    assert.equal(await theme.innerText(), "切换到深色");
+    assert.equal((await theme.boundingBox()).y, (await close.boundingBox()).y);
+    assert.equal(await page.locator(".codex-plus-side-panel-title + .sis-theme-toggle + .codex-plus-side-panel-close").count(), 1);
     await theme.click();
     assert.equal(await page.locator(".sis-panel").getAttribute("data-theme"), "dark");
+    assert.equal(await theme.innerText(), "切换到浅色");
+    assert.equal(await close.locator("path").evaluate(el => getComputedStyle(el).stroke), "rgb(237, 239, 243)");
     assert.equal(await page.locator(".sis-theme-toggle").evaluate(el => getComputedStyle(el.parentElement).backgroundColor), "rgb(25, 26, 29)");
+    await close.click();
+    assert.equal(await page.locator("aside").isVisible(), false);
+    await page.evaluate(() => window.openPanel());
+    assert.equal(await theme.count(), 1);
+    assert.equal(await theme.innerText(), "切换到浅色");
     await theme.click();
     assert.equal(await page.locator(".sis-panel").getAttribute("data-theme"), "light");
+    assert.equal(await close.locator("path").evaluate(el => getComputedStyle(el).stroke), "rgb(32, 33, 36)");
     assert.equal(await page.locator(".sis-theme-toggle").evaluate(el => getComputedStyle(el.parentElement).backgroundColor), "rgb(255, 255, 255)");
     await page.getByText("正在扫描图片并计算可节省的空间…").waitFor();
     const image = { line: 42, index: 1, ordinal: 30, category: "tool", action: "compress", beforeBytes: 60000, beforeMime: "image/png", afterBytes: 20000, afterDimensions: { width: 640, height: 480 } };
@@ -164,10 +238,25 @@ test("bounded side panel shows confirmation, progress, result and reopened histo
     assert.equal(await page.getByText(/预计压缩 undefined/).count(), 0);
     const defer = page.getByRole("button", { name: "排队并在下次启动前执行" });
     await defer.waitFor();
+    await page.getByRole("note").getByText(/写入锁/).waitFor();
     await page.getByRole("button", { name: "暂不排队" }).waitFor();
     assert.equal(await page.getByRole("button", { name: "取消预览" }).count(), 0);
     await defer.click();
     assert.equal(await page.evaluate(() => window.jobs.at(-1).mode), "defer");
+    await page.evaluate(() => window.finishJob({deferred:true}, "waiting"));
+    await page.getByRole("button", {name:"取消排队"}).waitFor();
+    const threadA = await page.evaluate(() => window.jobs.at(-1).threadId);
+    await page.evaluate(() => window.rowAction({session_id:"00000000-0000-0000-0000-000000000002", title:"会话 B"}));
+    assert.notEqual(await page.evaluate(() => window.jobs.at(-1).threadId), threadA);
+    await page.evaluate(() => window.finishJob({canDefer:true}, "preview"));
+    await page.getByRole("button", {name:"任务历史"}).click();
+    await page.locator(".sis-entry").filter({hasText:"Test chat"}).getByRole("button", {name:"取消排队"}).click();
+    await page.locator(".sis-state[data-status=cancelled]").waitFor();
+    assert.equal(await page.locator(".sis-detail").count(), 0);
+    await page.getByRole("button", {name:"当前任务"}).click();
+    assert.equal(await page.locator(".sis-title").innerText(), "会话 B");
+    await defer.click();
+    assert.equal(await page.evaluate(() => window.jobs.at(-1).threadId), "00000000-0000-0000-0000-000000000002");
     const demoResult = { beforeBytes: 3145728, afterBytes: 1321206,
       toolImagesCompressed: 3, toolImagesOmitted: 7,
       images: Array.from({ length: 10 }, (_, i) => ({
@@ -182,12 +271,13 @@ test("bounded side panel shows confirmation, progress, result and reopened histo
       document.querySelector("aside").style.width = "280px";
     });
     await page.getByRole("button", {name:"任务历史"}).click();
+    await page.locator(".sis-entry .sis-cancel").waitFor();
     await completed.click();
     assert.equal(await page.locator(".sis-detail").count(), 1);
     assert.equal(await page.getByText(/已排队；请完全退出/).count(), 0);
     assert.ok(await page.locator(".sis-body").evaluate(el => el.scrollWidth <= el.clientWidth));
     if (process.env.SIS_PREVIEWS) {
-        await page.addStyleTag({content:".sis-titlebar{visibility:hidden}"});
+      await page.addStyleTag({content:".sis-titlebar{visibility:hidden}"});
       await page.setViewportSize({width:970,height:700});
       await page.addStyleTag({content:`aside{font-family:"Microsoft YaHei UI",sans-serif;background:#191a1d;color:#edeff3;color-scheme:dark;--codex-plus-border:#383b40;--codex-plus-bg-elevated:#252930;width:370px!important;height:442px!important} aside *::-webkit-scrollbar{width:4px} aside *::-webkit-scrollbar-thumb{background:#555}`});
       const fs = require("node:fs/promises");
@@ -202,14 +292,17 @@ test("bounded side panel shows confirmation, progress, result and reopened histo
         window.finishJob(result,"done");
         document.querySelector("aside").style.setProperty("height","486px","important");
       }, demoResult);
+      await page.locator(".sis-body").evaluate(el => el.scrollTop = 0);
+      await shot("queued-tasks");
       await page.locator(".sis-job").first().click();
       await page.locator(".sis-body").evaluate(el => el.scrollTop = 0);
       await shot("slimming-result");
+      await theme.click();
       await page.getByRole("button", { name:"当前任务" }).click();
       await page.evaluate(() => {
         Object.assign(window.jobs.at(-1), {id:"demo3",title:"产品原型与界面截图整理",startedAt:"2026-12-07T13:24:18"});
-        window.finishJob({deferred:true,message:"此会话仍由 Codex 加载，当前无法安全预览。确认后会在下次启动前扫描当时保存的版本并执行瘦身。"},"preview");
-        document.querySelector("aside").style.setProperty("height","300px","important");
+        window.finishJob({deferred:true,message:"当前无法安全预览。排队后，拓展会在下次启动前扫描并处理届时保存的会话。"},"preview");
+        document.querySelector("aside").style.setProperty("height","486px","important");
       });
       await shot("deferred-confirmation");
       const cover = await browser.newPage({viewport:{width:1080,height:480}});
@@ -241,6 +334,7 @@ test("bounded side panel shows confirmation, progress, result and reopened histo
       await fs.mkdir(path.dirname(coverPath), {recursive:true});
       await cover.locator(".cover").screenshot({path:coverPath});
       await fs.copyFile(coverPath, path.join(__dirname, "assets", "preview.png"));
+      await fs.copyFile(coverPath, path.join(__dirname, "docs/images/cover.png"));
       await cover.close();
     }
   } finally {

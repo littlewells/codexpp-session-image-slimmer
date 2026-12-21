@@ -1,7 +1,7 @@
 {
   "id": "session-image-slimmer",
   "name": "会话图片一键瘦身",
-  "version": "0.4.3",
+  "version": "1.0.0",
   "description": "为 Codex 会话压缩或移除较早的历史图片，减少本地 rollout 文件体积与后续请求负担",
   "engines": {
     "codexpp": 1
@@ -91,6 +91,7 @@
   "screenshots": [
     "assets/preview.png",
     "assets/deferred-confirmation.png",
+    "assets/queued-tasks.png",
     "assets/slimming-result.png"
   ],
   "repository": "littlewells/codexpp-session-image-slimmer"

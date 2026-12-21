@@ -60,7 +60,9 @@
       let refreshVersion = 0;
       let stopStatusCheck;
       let themeButton;
-      let themeHeader;
+      let themePanel;
+      const darkTheme = () => panelTheme === "dark" || (panelTheme === "system" &&
+        (document.documentElement.dataset.theme || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light")) === "dark");
       const notified = new Set();
 
       ctx.effect(() => {
@@ -77,16 +79,27 @@
           .sis-panel{font-size:13px;line-height:1.55;--line:var(--codex-plus-border,#8884);--accent:light-dark(#175eb4,#85bcff)}
           .sis-panel[data-theme=light]{color:#202124;background:#fff;color-scheme:light;--line:#d9dce1;--accent:#175eb4;--codex-plus-border:#d9dce1;--codex-plus-bg-elevated:#f0f2f5}
           .sis-panel[data-theme=dark]{color:#edeff3;background:#191a1d;color-scheme:dark;--line:#383b40;--accent:#85bcff;--codex-plus-border:#383b40;--codex-plus-bg-elevated:#252930}
-          .sis-theme-toggle{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;margin-left:8px;padding:0;border:1px solid var(--codex-plus-border,#8885);border-radius:6px;background:transparent;color:inherit;vertical-align:middle;cursor:pointer}
-          .sis-native-header[data-sis-theme=light]{background:#fff!important;color:#202124!important;border-bottom:1px solid #d9dce1}
-          .sis-native-header[data-sis-theme=dark]{background:#191a1d!important;color:#edeff3!important;border-bottom:1px solid #383b40}
-          .sis-theme-toggle:hover{background:var(--codex-plus-bg-elevated,#8882)}
+          [data-sis-theme=light]{--sis-bg:#fff;--sis-text:#202124;--sis-line:#d9dce1;--sis-hover:#e9eff8;--sis-tint:#f0f5ff;--sis-action:#174f9f;color-scheme:light}
+          [data-sis-theme=dark]{--sis-bg:#191a1d;--sis-text:#edeff3;--sis-line:#41454e;--sis-hover:#333c4b;--sis-tint:#252e3b;--sis-action:#b4d5ff;color-scheme:dark}
+          [data-sis-theme], [data-sis-theme]>.codex-plus-side-panel-header{background:var(--sis-bg)!important;color:var(--sis-text)!important;border-color:var(--sis-line)!important}
+          [data-sis-theme] .codex-plus-side-panel-close{color:var(--sis-text)!important;opacity:1!important;flex:none}
+          [data-sis-theme] .codex-plus-side-panel-close svg{color:inherit!important}
+          [data-sis-theme] .codex-plus-side-panel-close path{stroke:currentColor!important}
+          [data-sis-theme] .sis-theme-toggle{display:inline-flex;align-items:center;justify-content:center;flex:none;gap:6px;height:28px;padding:0 9px;border:1px solid var(--sis-line);border-radius:7px;background:var(--sis-tint);color:var(--sis-action);font-family:inherit;font-size:12px;font-weight:600;line-height:1.3;white-space:nowrap;cursor:pointer}
+          [data-sis-theme=dark] .sis-theme-toggle svg{color:#ffcf70}
+          [data-sis-theme] :is(.sis-theme-toggle,.codex-plus-side-panel-close):hover{background:var(--sis-hover)}
           .sis-session-label{font-size:11px;font-weight:600;opacity:.65}
           .sis-tabs,.sis-actions,.sis-row-head,.sis-pager{display:flex;align-items:center;gap:8px;min-width:0}
           .sis-row-head,.sis-pager{justify-content:space-between}
           .sis-tabs{border-bottom:1px solid var(--line);gap:20px}
           .sis-body{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;padding:16px 3px 0;overflow-wrap:anywhere}
           .sis-body > *{margin:0 0 10px}
+          .sis-body:has(>.sis-lock-note){display:flex;flex-direction:column}
+          .sis-body:has(>.sis-lock-note)>*{flex-shrink:0}
+          .sis-body>.sis-lock-note{margin: auto 0 4px;padding:12px 14px;border:1px solid var(--line);border-radius:8px;background:color-mix(in srgb,var(--accent) 5%,transparent);line-height:1.65;font-size:12px}
+          .sis-lock-note strong{display:block;margin-bottom:4px;font-size:13px}
+          .sis-lock-note div{opacity:.85}
+          .sis-entry .sis-cancel{flex:none;font-size:12px;padding:4px 7px;color:var(--accent)}
           .sis-control,.sis-job{appearance:none;color:inherit;font:inherit;cursor:pointer;border:1px solid var(--codex-plus-border,#8885);border-radius:6px;background:transparent;padding:6px 9px;min-height:28px}
           .sis-control:hover,.sis-job:hover,.sis-control[aria-pressed=true]{background:var(--codex-plus-bg-elevated,#8882)}
           .sis-control:focus-visible,.sis-job:focus-visible{outline:2px solid #5298dc;outline-offset:1px}
@@ -138,8 +151,7 @@
       });
       ctx.effect(() => () => {
         themeButton?.remove();
-        themeHeader?.classList.remove("sis-native-header");
-        themeHeader?.removeAttribute("data-sis-theme");
+        themePanel?.removeAttribute("data-sis-theme");
       });
 
       const button = (label, action, extra = "") => {
@@ -165,6 +177,17 @@
       );
 
       const isBusy = () => pending || current?.status === "running";
+      function cancelButton(job, style) {
+        const cancel = button("取消排队", () => void cancelDeferred(job.id), style);
+        cancel.disabled = isBusy() || loadingHistory;
+        cancel.title = `取消排队：${truncate(job.title || job.threadId)}`;
+        return cancel;
+      }
+
+      function limitHistory(rows) {
+        let finished = 0;
+        return rows.filter(row => row.status === "waiting" || ++finished <= 30);
+      }
 
       function drawImages(body, images = [], preview = false) {
         if (!images.length) return;
@@ -252,7 +275,7 @@
         const oldBody = container.querySelector(".sis-body");
         const scrollTop = oldBody?.scrollTop ?? 0;
         const root = node("section", null, "sis-panel");
-        root.dataset.theme = panelTheme === "system" ? "system" : panelTheme;
+        root.dataset.theme = darkTheme() ? "dark" : "light";
         root.setAttribute("aria-label", "图片瘦身");
 
         const tabs = node("div", null, "sis-tabs");
@@ -306,7 +329,7 @@
             cancel.disabled = isBusy();
             actions.append(execute, cancel);
           } else if (current?.status === "waiting") {
-            actions.append(button("取消排队", () => void cancelDeferred(), "sis-primary"));
+            actions.append(cancelButton(current, "sis-primary"));
           } else if (!isBusy()) {
             actions.append(button("扫描当前会话", () => {
               const selection = currentTarget();
@@ -321,6 +344,16 @@
           }
           body.append(actions);
           if (current?.result) drawImages(body, current.result.images, current.status === "preview");
+          if (current?.status === "waiting" || (current?.status === "preview" &&
+              (current.result?.deferred || current.result?.canDefer))) {
+            const note = node("div", null, "sis-lock-note");
+            note.setAttribute("role", "note");
+            note.append(
+              node("strong", "为什么需要重启？"),
+              node("div", "对话结束后，Codex 仍可能持有写入锁。为避免同时修改会话文件，请完全退出 Codex，再通过 Codex++ 启动。拓展会在加载前依次处理已解锁的会话。"),
+            );
+            body.append(note);
+          }
         } else if (!history.length) {
           body.append(node("div", loadingHistory && !historyLoaded ? "正在读取任务历史…" : "暂无任务记录", "sis-caption"));
         } else {
@@ -352,7 +385,8 @@
             entry.setAttribute("aria-expanded", String(expanded));
             entry.title = truncate(job.title || job.threadId);
             entry.append(node("span", entry.title, "sis-clip"), stateLine(job));
-            row.append(remove, entry);
+            if (job.status === "waiting") row.append(entry, cancelButton(job, "sis-cancel"));
+            else row.append(remove, entry);
             item.append(row);
             if (expanded) {
               const detail = node("div", null, "sis-detail");
@@ -372,16 +406,22 @@
 
       function receive(job) {
         if (!job || (current?.id === job.id && current.status === job.status && current.status !== "running")) return;
+        if (job.status === "cancelled" && history.some(row => row.id === job.id && row.status === "cancelled")) return;
         refreshVersion += 1;
-        current = job;
-        target = { id: job.threadId, title: job.title };
-        errorText = "";
+        if (job.status !== "cancelled" || current?.id === job.id) {
+          current = job;
+          target = { id: job.threadId, title: job.title };
+          errorText = "";
+        }
         if (job.status !== "running" && job.status !== "preview") {
-          history = [job, ...history.filter(({ id }) => id !== job.id)].slice(0, 30);
-          if (!notified.has(job.id)) {
-            notified.add(job.id);
+          history = limitHistory([job, ...history.filter(({ id }) => id !== job.id)]);
+          const notification = `${job.id}:${job.status}`;
+          if (!notified.has(notification)) {
+            notified.add(notification);
             const summary = job.status === "done"
               ? `图片瘦身完成，节省 ${bytes(Math.max(0, job.result.beforeBytes - job.result.afterBytes))}`
+              : job.status === "cancelled"
+                ? `已取消排队：${truncate(job.title || job.threadId, 32)}`
               : job.status === "waiting"
                 ? "已排队；完全退出 Codex 后再通过 Codex++ 启动即可执行"
                 : `图片瘦身 · ${labels[job.status]}${job.message ? `：${job.message}` : ""}`;
@@ -442,7 +482,7 @@
             }
           } else {
             const ids = new Set(history.map(({ id }) => id));
-            history = [...history, ...snapshot.history.filter(({ id }) => !ids.has(id))].slice(0, 30);
+            history = limitHistory([...history, ...snapshot.history.filter(({ id }) => !ids.has(id))]);
           }
           historyLoaded = true;
         } catch (error) {
@@ -473,7 +513,13 @@
             mode, threadId: selection.id, title: selection.title,
             options: previewOptions, expectedVersion,
           });
-          if (version === refreshVersion) current = job;
+          if (version === refreshVersion) {
+            current = job;
+            if (job.status === "waiting") {
+              autoRun = false;
+              history = limitHistory([job, ...history.filter(row => row.id !== job.id)]);
+            }
+          }
         } catch (error) {
           errorText = shortError(error);
           autoRun = false;
@@ -494,12 +540,13 @@
         }
       }
 
-      async function cancelDeferred() {
-        if (pending || current?.status !== "waiting") return;
+      async function cancelDeferred(id) {
+        if (isBusy() || loadingHistory) return;
         pending = true;
+        errorText = "";
         draw();
         try {
-          const job = await ctx.backend.call("cancelDeferred", { id: current.id });
+          const job = await ctx.backend.call("cancelDeferred", { id });
           receive(job);
         } catch (error) {
           errorText = shortError(error);
@@ -566,38 +613,33 @@
       });
 
       function installThemeButton() {
-        if (themeButton?.isConnected) return;
-        let scope = container;
-        for (let depth = 0; depth < 5 && scope; depth++, scope = scope.parentElement) {
-          const title = [...scope.querySelectorAll("h1,h2,[role=heading],div,span")]
-            .find((element) => element !== container && !container.contains(element) &&
-              element.textContent.trim() === "图片瘦身" && element.getClientRects().length);
-          if (!title) continue;
+        const panelRoot = container.closest(".codex-plus-side-panel") || container.parentElement;
+        const close = panelRoot?.querySelector(":scope > .codex-plus-side-panel-header .codex-plus-side-panel-close");
+        if (!close) return;
+        if (themePanel !== panelRoot) {
+          themePanel?.removeAttribute("data-sis-theme");
+          themePanel = panelRoot;
+        }
+        if (!themeButton) {
           themeButton = node("button", null, "sis-theme-toggle");
           themeButton.type = "button";
-          const updateThemeButton = () => {
-            const dark = panelTheme === "dark" ||
-              (panelTheme === "system" && matchMedia("(prefers-color-scheme: dark)").matches);
-            themeHeader = themeButton.parentElement;
-            themeHeader.classList.add("sis-native-header");
-            if (panelTheme === "system") themeHeader.removeAttribute("data-sis-theme");
-            else themeHeader.dataset.sisTheme = panelTheme;
-            themeButton.title = dark ? "切换到浅色主题" : "切换到深色主题";
-            themeButton.setAttribute("aria-label", themeButton.title);
-            themeButton.innerHTML = dark
+          themeButton.onclick = () => {
+            panelTheme = darkTheme() ? "light" : "dark";
+            try { localStorage.setItem("sis-theme", panelTheme); } catch {}
+            installThemeButton();
+            draw();
+          };
+        }
+        if (themeButton.nextElementSibling !== close) close.before(themeButton);
+        const dark = darkTheme();
+        themePanel.dataset.sisTheme = dark ? "dark" : "light";
+        const label = dark ? "切换到浅色" : "切换到深色";
+        themeButton.title = `${label}主题`;
+        themeButton.setAttribute("aria-label", themeButton.title);
+        themeButton.innerHTML = dark
               ? '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"/></svg>'
               : '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.9 13A9 9 0 0 1 11 3.1 9 9 0 1 0 20.9 13Z"/></svg>';
-          };
-          themeButton.onclick = () => {
-            panelTheme = panelTheme === "dark" ? "light" : "dark";
-            try { localStorage.setItem("sis-theme", panelTheme); } catch {}
-            if (container?.isConnected) draw();
-            updateThemeButton();
-          };
-          title.after(themeButton);
-          updateThemeButton();
-          return;
-        }
+        themeButton.append(document.createTextNode(label));
       }
 
       ctx.effect(() => {
@@ -621,28 +663,32 @@
         host.append(launch);
         const size = 30, gap = 8;
         let frame = 0;
-        const observed = new Set();
+        let placement;
         const schedule = () => {
           if (!frame) frame = requestAnimationFrame(place);
         };
-        const observer = new ResizeObserver(schedule);
         function place() {
           frame = 0;
+          if (panelTheme === "system" && container?.isConnected && themePanel &&
+              themePanel.dataset.sisTheme !== (darkTheme() ? "dark" : "light")) {
+            installThemeButton();
+            draw();
+          }
           const menu = document.querySelector('[role="menubar"]');
           const bar = menu?.parentElement;
           const token = document.getElementById("codex-daily-token-usage");
-          const targets = new Set([menu, bar, token].filter(Boolean));
-          for (const item of observed) {
-            if (!targets.has(item)) { observer.unobserve(item); observed.delete(item); }
-          }
-          for (const item of targets) {
-            if (!observed.has(item)) { observer.observe(item); observed.add(item); }
+          // A late-loading usage button gets one initial placement. Popovers never move it.
+          if (placement) {
+            if (innerWidth < placement.minWidth) host.remove();
+            else if (!host.isConnected) document.body.append(host);
+            if (placement.withToken || !token) return;
           }
           const bounds = bar?.getBoundingClientRect();
           const usage = token?.getBoundingClientRect();
           const hasBar = bounds && bounds.top <= 4 && bounds.height >= size && bounds.height <= 64;
-          const hasToken = usage?.width && usage.height && usage.top >= 0 && usage.top < 10 &&
-            getComputedStyle(token).visibility !== "hidden";
+          const hasToken = Boolean(usage?.width && usage.height && usage.top >= 0 && usage.top < 10 &&
+            getComputedStyle(token).visibility !== "hidden");
+          if (placement && !hasToken) return;
           if (!hasBar && !hasToken) return host.remove();
           const row = hasBar ? bounds : usage;
           const top = Math.max(0, Math.round(row.top + (row.height - size) / 2));
@@ -650,13 +696,14 @@
           const reserved = hasBar ? parseFloat(getComputedStyle(bar).paddingRight) : 0;
           const right = innerWidth - Math.max(132, reserved);
           let left = Math.floor(Math.min(right, hasToken ? usage.left - gap : right) - size);
-          // Check only the proposed title-bar area, including overlays outside the native bar.
+          // Ignore controls inside floating panels even if the panel was open at startup.
           while (left >= min) {
             let next = left;
             for (const y of [top + 2, top + size / 2, top + size - 2]) {
               for (let x = left - 4; x <= left + size + 4; x += 3) {
                 for (const el of document.elementsFromPoint(x, y)) {
                   if (el === bar || el.contains(bar) || host.contains(el)) continue;
+                  if (el.closest('#codex-daily-token-usage-panel, [role="dialog"], [role="menu"], [popover], dialog')) continue;
                   const rect = el.getBoundingClientRect();
                   if (rect.height > 64 || rect.width >= innerWidth * 0.9) continue;
                   next = Math.min(next, Math.floor(rect.left - size - gap));
@@ -667,9 +714,14 @@
             if (next === left) break;
             left = next;
           }
-          if (left < min) return host.remove();
-          if (host.style.left !== `${left}px`) host.style.left = `${left}px`;
-          if (host.style.top !== `${top}px`) host.style.top = `${top}px`;
+          if (left < min) {
+            placement = undefined;
+            return host.remove();
+          }
+          const inset = innerWidth - left - size;
+          placement = { withToken: hasToken, minWidth: min + inset + size };
+          host.style.right = `${inset}px`;
+          host.style.top = `${top}px`;
           if (!host.isConnected) document.body.append(host);
         }
         ctx.onScan(schedule);
@@ -677,7 +729,6 @@
         schedule();
         return () => {
           cancelAnimationFrame(frame);
-          observer.disconnect();
           host.remove();
         };
       });

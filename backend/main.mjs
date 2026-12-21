@@ -119,23 +119,6 @@ const sqliteExec = async (dbPath, sql) => {
   }
 };
 
-const writeJsonAtomic = async (filePath, value) => {
-  await fsp.mkdir(path.dirname(filePath), { recursive: true });
-  const temporary = `${filePath}.${randomId()}.tmp`;
-  try {
-    const handle = await fsp.open(temporary, "wx", 0o600);
-    try {
-      await handle.writeFile(JSON.stringify(value), "utf8");
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
-    await fsp.rename(temporary, filePath);
-  } finally {
-    await fsp.rm(temporary, { force: true }).catch(() => {});
-  }
-};
-
 const resolveRolloutPath = async (threadId) => {
   const stateDb = path.join(codexHome(), "state_5.sqlite");
   const rows = await sqliteJson(
@@ -773,7 +756,7 @@ const inspectThread = async ({ threadId, options }, phase = () => {}) => {
     return {
       canDefer: true,
       deferred: true,
-      message: "此会话仍由 Codex 加载，当前无法安全预览。确认后会在下次启动前扫描当时保存的版本并执行瘦身。",
+      message: "当前无法安全预览。排队后，拓展会在下次启动前扫描并处理届时保存的会话。",
     };
   }
   const filePath = await resolveRolloutPath(threadId);
@@ -804,35 +787,6 @@ const inspectThread = async ({ threadId, options }, phase = () => {}) => {
     failedCount: plan.failedCount,
     images: [...plan.plan.values()].map(imageDetail).sort((a, b) => a.line - b.line || a.index - b.index),
   };
-};
-
-const queueDeferredThread = async ({ id, threadId, requestedThreadId, title, options, startedAt }) => {
-  threadId = await resolveThreadId(threadId);
-  validateThreadId(threadId);
-  const filePath = deferredPath();
-  let existing;
-  try {
-    existing = JSON.parse(await fsp.readFile(filePath, "utf8"));
-  } catch (error) {
-    if (error.code !== "ENOENT") throw new Error("无法读取已有的延迟瘦身任务；未覆盖该任务。");
-  }
-  if (existing && !["done", "noop", "failed", "cancelled"].includes(existing.status)) {
-    throw new Error("已有一个延迟瘦身任务尚未结束，请先完成或取消它。");
-  }
-  const deferred = {
-    schemaVersion: 1,
-    id,
-    threadId,
-    requestedThreadId,
-    title: typeof title === "string" ? title.slice(0, 90) : "",
-    options: mergeOptions(options),
-    status: "queued",
-    message: "已排队；请完全退出 Codex，再通过 Codex++ 启动 Codex。",
-    startedAt,
-    queuedAt: new Date().toISOString(),
-  };
-  await writeJsonAtomic(filePath, deferred);
-  return { deferred: true, message: deferred.message };
 };
 
 const slimThread = async ({ threadId, options, expectedVersion, jobId, deadlineAt }, phase = () => {}) => {
@@ -918,7 +872,7 @@ export default ({ dataDir, emit, log }) => createJobs({
   resolveThreadId,
   inspectThread,
   slimThread,
-  queueDeferredThread,
+  mergeOptions,
 });
 
 export { checkWriterLock, markPlan, mergeOptions, resolveThreadId, runDeferredThread, writeSlimmedFile };
